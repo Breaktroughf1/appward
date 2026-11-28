@@ -1,33 +1,46 @@
+# GoReleaser v2 configuration. Builds are reproducible: CGO disabled,
+# -trimpath, and file timestamps fixed to the commit time.
 version: 2
 project_name: appward
 
-before:
-  hooks:
-    - go mod verify
-
 builds:
-  - main: ./cmd/appward
-    env: [CGO_ENABLED=0]
-    flags: [-trimpath]
-    mod_timestamp: "{{ .CommitTimestamp }}" # reproducible builds
-    ldflags:
-      - -s -w -X github.com/Breaktroughf1/appward/internal/cli.Version={{ .Version }}
+  - id: appward
+    main: ./cmd/appward
+    binary: appward
+    env:
+      - CGO_ENABLED=0
     goos: [linux, darwin, windows]
     goarch: [amd64, arm64]
+    flags:
+      - -trimpath
+    ldflags:
+      # The tag (vX.Y.Z), so `appward version` prints "appward vX.Y.Z".
+      - -s -w -X github.com/Breaktroughf1/appward/internal/cli.Version={{ .Tag }}
+    mod_timestamp: "{{ .CommitTimestamp }}"
 
 archives:
-  - formats: [tar.gz]
+  - id: default
+    formats: [tar.gz]
     format_overrides:
       - goos: windows
         formats: [zip]
-    files: [LICENSE, README.md, SECURITY.md]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - README.md
+      - SECURITY.md
+    builds_info:
+      mtime: "{{ .CommitDate }}"
+
+# CycloneDX/SPDX SBOM per archive (syft).
+sboms:
+  - artifacts: archive
 
 checksum:
   name_template: checksums.txt
+  algorithm: sha256
 
-sboms:
-  - artifacts: archive # CycloneDX/SPDX SBOM per archive via syft
-
+# Keyless Sigstore signature over checksums.txt (verifies every archive).
 signs:
   - id: cosign
     artifacts: checksum
@@ -39,6 +52,25 @@ signs:
       - ${artifact}
       - --yes
 
+source:
+  enabled: true
+  name_template: "{{ .ProjectName }}_{{ .Version }}_source"
+
+release:
+  github:
+    owner: Breaktroughf1
+    name: appward
+  prerelease: auto
+  footer: |
+    Verify a download:
+    ```sh
+    cosign verify-blob --bundle checksums.txt.sigstore.json \
+      --certificate-identity "https://github.com/Breaktroughf1/appward/.github/workflows/release.yml@refs/tags/{{ .Tag }}" \
+      --certificate-oidc-issuer https://token.actions.githubusercontent.com checksums.txt
+    sha256sum --ignore-missing -c checksums.txt
+    gh attestation verify appward_{{ .Version }}_linux_amd64.tar.gz --repo Breaktroughf1/appward
+    ```
+
 changelog:
-  use: github
-  sort: asc
+  # Release notes come from CHANGELOG.md (--release-notes in release.yml).
+  disable: true

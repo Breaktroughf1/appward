@@ -4,3 +4,9 @@
 coverage.out
 *.sarif
 appward-report.md
+packaging/out/
+packaging/npm/LICENSE
+packaging/pypi/LICENSE
+packaging/npm/lib/release.json
+packaging/pypi/src/appward/_release.py
+__pycache__/

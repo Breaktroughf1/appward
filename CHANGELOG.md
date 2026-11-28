@@ -11,6 +11,9 @@ First release.
 - Owner-attested, read-only probes for Supabase tables, Firebase RTDB and Storage, Google API keys (Gemini) and LLM/GitHub token liveness.
 - Blast-radius report in text, JSON, SARIF 2.1.0 and Markdown with Mermaid graphs, plus a GitHub Action with code scanning and job-summary output.
 
+### Distribution
+- Distribution: Homebrew (`breaktroughf1/tap/appward`), npm (`appward`), PyPI (`appward`) and a signed container image (`ghcr.io/breaktroughf1/appward`). The npm and PyPI packages download the release archive and check it against SHA-256 values pinned from the Sigstore-verified `checksums.txt`.
+
 ### Security
 - Built with Go 1.27.4; Go 1.24 has standard-library vulnerabilities. CI runs govulncheck, CodeQL and OpenSSF Scorecard.
 - Every GitHub Action is pinned to a commit SHA.

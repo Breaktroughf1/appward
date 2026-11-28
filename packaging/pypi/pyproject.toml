@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools==84.2.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "appward"
+version = "0.0.0"
+description = "Find the keys and backends shipped inside web, Android and iOS apps, and what each one can reach (runs the signed appward binary)"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.9"
+authors = [{ name = "Breaktrough" }]
+keywords = ["secrets", "supabase", "firebase", "apk", "ipa", "mobile-security", "web-security", "sarif"]
+classifiers = [
+  "Environment :: Console",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: Microsoft :: Windows",
+  "Topic :: Security",
+  "Topic :: Software Development :: Quality Assurance",
+]
+
+[project.urls]
+Homepage = "https://github.com/Breaktroughf1/appward"
+Source = "https://github.com/Breaktroughf1/appward"
+Issues = "https://github.com/Breaktroughf1/appward/issues"
+
+[project.scripts]
+appward = "appward.__main__:main"
+
+[tool.setuptools.package-data]
+appward = ["py.typed"]

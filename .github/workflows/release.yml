@@ -1,8 +1,14 @@
 name: release
 
+# Builds signed, reproducible archives with GoReleaser for a vX.Y.Z tag:
+# keyless Sigstore signature over checksums.txt and SLSA build provenance.
+# packages.yml (npm, PyPI) and container.yml (GHCR) start when this workflow
+# succeeds: a release created with GITHUB_TOKEN does not itself trigger other
+# workflows, so they listen for this run instead.
+
 on:
   push:
-    tags: ["v*"]
+    tags: ["v*.*.*"]
 
 permissions:
   contents: read
@@ -12,8 +18,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write      # create the GitHub release
-      id-token: write      # keyless signing and provenance
-      attestations: write  # build provenance attestations
+      id-token: write      # Sigstore keyless signing and build provenance
+      attestations: write  # SLSA build provenance attestations
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -22,18 +28,26 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - run: go test -race ./...
+          cache: false
+      - name: Test before releasing
+        run: go test -race ./...
+      - name: Release notes from CHANGELOG.md
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          awk -v tag="$TAG" '$0 ~ "^## "tag" " {on=1; next} on && /^## / {exit} on' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          if [ ! -s "$RUNNER_TEMP/notes.md" ]; then echo "See CHANGELOG.md" > "$RUNNER_TEMP/notes.md"; fi
       - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
       - uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
       - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
+          distribution: goreleaser
           version: v2.20.3
-          args: release --clean
+          args: release --clean --release-notes ${{ runner.temp }}/notes.md
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      - name: Attest build provenance (SLSA)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: |
-            dist/*.tar.gz
-            dist/*.zip
-            dist/checksums.txt
+          subject-checksums: dist/checksums.txt

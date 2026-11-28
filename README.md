@@ -47,9 +47,16 @@ Firebase / Google Cloud
 
 ## Install
 
-```bash
-go install github.com/Breaktroughf1/appward/cmd/appward@latest
-```
+| Channel | Command |
+|---|---|
+| Homebrew | `brew install breaktroughf1/tap/appward` |
+| npm | `npx appward scan dist/` |
+| PyPI | `uvx appward scan dist/` or `pipx install appward` |
+| Go | `go install github.com/Breaktroughf1/appward/cmd/appward@latest` |
+| Container | `docker run --rm -v "$PWD:/src:ro" ghcr.io/breaktroughf1/appward version` |
+| Binaries | [GitHub releases](https://github.com/Breaktroughf1/appward/releases) |
+
+The npm and PyPI packages contain no binary: on first run they download the release archive for your platform and refuse it unless its SHA-256 matches the value pinned from the release's Sigstore-verified `checksums.txt`.
 
 Appward is a single static binary with no third-party dependencies (Go standard library only). Releases are signed with cosign and come with SLSA provenance and an SBOM.
 

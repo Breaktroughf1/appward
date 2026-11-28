@@ -1,0 +1,44 @@
+{
+  "name": "appward",
+  "version": "0.0.0",
+  "description": "Find the keys and backends shipped inside web, Android and iOS apps, and what each one can reach (installs the signed appward binary)",
+  "keywords": [
+    "secrets",
+    "supabase",
+    "firebase",
+    "apk",
+    "ipa",
+    "mobile-security",
+    "web-security",
+    "sarif"
+  ],
+  "homepage": "https://github.com/Breaktroughf1/appward",
+  "bugs": "https://github.com/Breaktroughf1/appward/issues",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Breaktroughf1/appward.git"
+  },
+  "license": "Apache-2.0",
+  "author": "Breaktrough (https://breaktroughf1.com)",
+  "bin": {
+    "appward": "bin/appward.js"
+  },
+  "files": [
+    "bin/",
+    "lib/",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "os": [
+    "darwin",
+    "linux",
+    "win32"
+  ],
+  "cpu": [
+    "x64",
+    "arm64"
+  ]
+}
