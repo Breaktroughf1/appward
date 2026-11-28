@@ -130,6 +130,7 @@ func cmdScan(args []string, env Env) error {
 	budget := fs.Int("probe-budget", 400, "maximum number of probe requests")
 	format := fs.String("format", "text", "output format: "+strings.Join(report.Formats, ", "))
 	output := fs.String("output", "", "write the report to a file")
+	fs.StringVar(output, "o", "", "shorthand for --output")
 	failOn := fs.String("fail-on", "high", "exit 1 at or above: info, low, medium, high, critical, none")
 	ignoreFile := fs.String("ignore-file", ".appwardignore", "file of fingerprints or rule IDs to suppress, one per line")
 	hideInfo := fs.Bool("hide-info", false, "omit info-level findings (public identifiers) from the report")
