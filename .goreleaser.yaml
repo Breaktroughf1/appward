@@ -1,0 +1,40 @@
+version: 2
+project_name: appward
+
+before:
+  hooks:
+    - go mod verify
+
+builds:
+  - main: ./cmd/appward
+    env: [CGO_ENABLED=0]
+    flags: [-trimpath]
+    mod_timestamp: "{{ .CommitTimestamp }}" # reproducible builds
+    ldflags:
+      - -s -w -X github.com/BreaktroughF1/appward/internal/cli.Version={{ .Version }}
+    goos: [linux, darwin, windows]
+    goarch: [amd64, arm64]
+
+archives:
+  - formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    files: [LICENSE, README.md, SECURITY.md]
+
+checksum:
+  name_template: checksums.txt
+
+sboms:
+  - artifacts: archive # CycloneDX/SPDX SBOM per archive via syft
+
+signs:
+  - cmd: cosign
+    signature: "${artifact}.sig"
+    certificate: "${artifact}.pem"
+    args: ["sign-blob", "--yes", "--output-signature=${signature}", "--output-certificate=${certificate}", "${artifact}"]
+    artifacts: checksum
+
+changelog:
+  use: github
+  sort: asc

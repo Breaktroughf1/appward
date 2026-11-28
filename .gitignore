@@ -1,0 +1,6 @@
+/appward
+/dist/
+/demo/
+coverage.out
+*.sarif
+appward-report.md

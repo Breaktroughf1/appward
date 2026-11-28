@@ -1,0 +1,86 @@
+name: Appward
+description: See what your shipped app gives away, and what each leaked key can actually reach.
+author: Breaktrough
+branding:
+  icon: shield
+  color: orange
+
+inputs:
+  targets:
+    description: "Space-separated paths to scan: build output (dist/, build/), an .apk/.aab/.ipa, or the repository root"
+    default: "."
+  args:
+    description: "Extra flags, e.g. '--migrations supabase/migrations --hide-info'. Probing needs '--probe --i-own-this'."
+    default: ""
+  fail-on:
+    description: Lowest severity that fails the job (info, low, medium, high, critical, none)
+    default: high
+  sarif:
+    description: Upload SARIF to GitHub code scanning (needs security-events write)
+    default: "true"
+  sarif-file:
+    description: Path for the SARIF report
+    default: appward.sarif
+  summary:
+    description: Write the blast-radius report (with graph) to the job summary
+    default: "true"
+
+outputs:
+  exit-code:
+    description: appward's exit code (0 ok, 1 findings at/above fail-on, 2 usage, 3 runtime)
+    value: ${{ steps.run.outputs.exit-code }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-go@v5
+      with:
+        go-version-file: ${{ github.action_path }}/go.mod
+        cache: false
+
+    - name: Build appward
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      env:
+        CGO_ENABLED: "0"
+      run: go build -trimpath -o "$RUNNER_TEMP/appward" ./cmd/appward
+
+    - name: Run appward
+      id: run
+      shell: bash
+      env:
+        AW_TARGETS: ${{ inputs.targets }}
+        AW_ARGS: ${{ inputs.args }}
+        AW_FAIL_ON: ${{ inputs.fail-on }}
+        AW_SARIF: ${{ inputs.sarif }}
+        AW_SARIF_FILE: ${{ inputs.sarif-file }}
+        AW_SUMMARY: ${{ inputs.summary }}
+      run: |
+        set -u
+        # Inputs come from the environment and are never interpolated into the script.
+        read -r -a targets <<< "$AW_TARGETS"
+        read -r -a extra <<< "$AW_ARGS"
+        set +e
+        "$RUNNER_TEMP/appward" scan "${targets[@]}" "${extra[@]}" --fail-on "$AW_FAIL_ON"
+        code=$?
+        if [ "$AW_SARIF" = "true" ]; then
+          "$RUNNER_TEMP/appward" scan "${targets[@]}" "${extra[@]}" --format sarif --output "$AW_SARIF_FILE" --fail-on none
+        fi
+        if [ "$AW_SUMMARY" = "true" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          "$RUNNER_TEMP/appward" scan "${targets[@]}" "${extra[@]}" --format markdown --fail-on none >> "$GITHUB_STEP_SUMMARY"
+        fi
+        set -e
+        echo "exit-code=$code" >> "$GITHUB_OUTPUT"
+
+    - name: Upload SARIF
+      if: ${{ always() && inputs.sarif == 'true' && hashFiles(inputs.sarif-file) != '' }}
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ inputs.sarif-file }}
+        category: appward
+
+    - name: Enforce result
+      shell: bash
+      env:
+        CODE: ${{ steps.run.outputs.exit-code }}
+      run: exit "$CODE"
