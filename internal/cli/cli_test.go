@@ -1,0 +1,265 @@
+package cli
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/BreaktroughF1/appward/internal/fixture"
+)
+
+type res struct {
+	code     int
+	out, err string
+}
+
+func run(t *testing.T, env Env, args ...string) res {
+	t.Helper()
+	var o, e bytes.Buffer
+	env.Stdout, env.Stderr = &o, &e
+	return res{Run(args, env), o.String(), e.String()}
+}
+
+func demo(t *testing.T) (string, fixture.Values) {
+	t.Helper()
+	dir := t.TempDir()
+	v, err := fixture.WriteWebApp(filepath.Join(dir, "web"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	apk, _, err := fixture.APK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "demo.apk"), apk, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir, v
+}
+
+type jsonReport struct {
+	Findings []struct {
+		RuleID   string `json:"ruleId"`
+		Severity string `json:"severity"`
+		Title    string `json:"title"`
+		Detail   string `json:"detail"`
+		Value    string `json:"value"`
+		Probed   bool   `json:"probed"`
+	} `json:"findings"`
+	BlastRadius []struct {
+		ID     string `json:"id"`
+		Status string `json:"status"`
+	} `json:"blastRadius"`
+}
+
+func parse(t *testing.T, s string) jsonReport {
+	t.Helper()
+	var r jsonReport
+	if err := json.Unmarshal([]byte(s), &r); err != nil {
+		t.Fatalf("bad JSON: %v\n%s", err, s)
+	}
+	return r
+}
+
+func (r jsonReport) has(rule, sev string) bool {
+	for _, f := range r.Findings {
+		if f.RuleID == rule && (sev == "" || f.Severity == sev) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestStaticScan(t *testing.T) {
+	dir, v := demo(t)
+	r := run(t, Env{}, "scan", filepath.Join(dir, "web"), filepath.Join(dir, "demo.apk"), "--format", "json")
+	if r.code != ExitPolicy {
+		t.Fatalf("exit %d: %s", r.code, r.err)
+	}
+	rep := parse(t, r.out)
+	for _, want := range [][2]string{
+		{"AW001", "critical"}, // service_role in dex
+		{"AW003", "critical"}, // stripe + razorpay secrets
+		{"AW005", "critical"}, // OpenAI
+		{"AW050", "info"},     // anon key is expected
+		{"AW051", "low"},      // Google key from UTF-16 resources
+		{"AW052", "info"},     // publishable / key IDs are not leaks
+		{"AW201", "critical"}, // RLS off on profiles (auto-found migrations)
+	} {
+		if !rep.has(want[0], want[1]) {
+			t.Errorf("missing %s/%s", want[0], want[1])
+		}
+	}
+	if rep.has("AW202", "") || rep.has("AW204", "") {
+		t.Error("ownership-scoped policy on orders reported as weak")
+	}
+	// Secrets never appear in full in any output format.
+	for _, f := range []string{"json", "text", "sarif", "markdown"} {
+		out := run(t, Env{}, "scan", dir, "--format", f).out
+		for _, secret := range []string{v.ServiceJWT, v.StripeLive, v.RazorpaySecret, v.OpenAI, v.AnonJWT} {
+			if strings.Contains(out, secret) {
+				t.Errorf("%s output leaks a full secret", f)
+			}
+		}
+	}
+	if strings.Contains(r.out, "YOUR_RAZORPAY") {
+		t.Error("placeholder reported")
+	}
+}
+
+func TestProbeRequiresAttestation(t *testing.T) {
+	dir, _ := demo(t)
+	r := run(t, Env{}, "scan", dir, "--probe")
+	if r.code != ExitUsage || !strings.Contains(r.err, "--i-own-this") {
+		t.Fatalf("probe without attestation: %+v", r)
+	}
+}
+
+// fakeBackends answers as Supabase, Firebase, Gemini and OpenAI would.
+type fakeBackends struct {
+	mu      sync.Mutex
+	methods map[string]int
+	srv     *httptest.Server
+}
+
+func newFake(t *testing.T) *fakeBackends {
+	fb := &fakeBackends{methods: map[string]int{}}
+	fb.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fb.mu.Lock()
+		fb.methods[r.Method]++
+		fb.mu.Unlock()
+		switch r.Host {
+		case fixture.SupabaseRef + ".supabase.co":
+			if r.Header.Get("apikey") == "" {
+				w.WriteHeader(401)
+				return
+			}
+			switch r.URL.Path {
+			case "/rest/v1/":
+				w.Write([]byte(`{"paths":{"/":{},"/profiles":{},"/orders":{},"/countries":{},"/rpc/admin_stats":{}}}`))
+			case "/rest/v1/profiles":
+				if r.Header.Get("Prefer") != "count=exact" || r.Header.Get("Range") != "0-0" {
+					t.Errorf("profiles probe not count-only: %v", r.Header)
+				}
+				w.Header().Set("Content-Range", "0-0/1204")
+				w.WriteHeader(206)
+			case "/rest/v1/countries":
+				w.Header().Set("Content-Range", "*/0")
+				w.WriteHeader(200)
+			default:
+				w.WriteHeader(401) // orders: protected by RLS
+			}
+		case "demo-app-default-rtdb.firebaseio.com":
+			if r.URL.Query().Get("shallow") != "true" {
+				t.Errorf("RTDB probe not shallow")
+			}
+			w.Write([]byte(`{"users":true,"chats":true,"payments":true}`))
+		case "firebasestorage.googleapis.com":
+			w.Write([]byte(`{"items":[{"name":"kyc/aadhaar-1.jpg"}]}`))
+		case "generativelanguage.googleapis.com":
+			w.Write([]byte(`{"models":[{"name":"models/gemini"}]}`))
+		case "api.openai.com":
+			w.WriteHeader(401) // the leaked key was already revoked
+		default:
+			t.Errorf("unexpected probe host %s", r.Host)
+			w.WriteHeader(404)
+		}
+	}))
+	t.Cleanup(fb.srv.Close)
+	return fb
+}
+
+type rewrite struct{ target *url.URL }
+
+func (rw rewrite) RoundTrip(r *http.Request) (*http.Response, error) {
+	r2 := r.Clone(r.Context())
+	r2.Host = r.URL.Host
+	r2.URL.Scheme, r2.URL.Host = rw.target.Scheme, rw.target.Host
+	return http.DefaultTransport.RoundTrip(r2)
+}
+
+func TestProbe(t *testing.T) {
+	dir, _ := demo(t)
+	fb := newFake(t)
+	u, _ := url.Parse(fb.srv.URL)
+	env := Env{ProbeClient: &http.Client{Transport: rewrite{u}}}
+	r := run(t, env, "scan", dir, "--probe", "--i-own-this", "--format", "json")
+	if r.code != ExitPolicy {
+		t.Fatalf("exit %d: %s", r.code, r.err)
+	}
+	rep := parse(t, r.out)
+	check := func(rule, sev, contains string) {
+		t.Helper()
+		for _, f := range rep.Findings {
+			if f.RuleID == rule && f.Severity == sev && strings.Contains(f.Title+" "+f.Detail, contains) {
+				return
+			}
+		}
+		t.Errorf("missing %s/%s containing %q", rule, sev, contains)
+	}
+	check("AW301", "critical", "1,204 rows")   // profiles: sensitive and populated
+	check("AW301", "medium", "countries")      // readable but empty
+	check("AW302", "critical", "3 top-level")  // RTDB open
+	check("AW303", "high", "demo-app.appspot") // storage listable
+	check("AW304", "high", "Gemini")           // key unrestricted
+	check("AW305", "info", "3 exposed")        // schema listing (/ and /rpc/* excluded)
+	check("AW005", "low", "rejected")          // OpenAI key revoked → downgraded
+	for _, f := range rep.Findings {
+		if f.RuleID == "AW301" && strings.Contains(f.Title, "orders") {
+			t.Error("RLS-protected table reported as readable")
+		}
+	}
+	for m := range fb.methods {
+		if m != http.MethodGet && m != http.MethodHead {
+			t.Errorf("probe used %s", m)
+		}
+	}
+	md := run(t, env, "scan", dir, "--probe", "--i-own-this", "--format", "markdown").out
+	if !strings.Contains(md, "```mermaid") || !strings.Contains(md, "Exposed: verified") {
+		t.Errorf("markdown report missing blast radius:\n%s", md)
+	}
+}
+
+func TestIgnoreAndThreshold(t *testing.T) {
+	dir, _ := demo(t)
+	ignore := filepath.Join(dir, ".ignore")
+	os.WriteFile(ignore, []byte("AW001\nAW003 # accepted for demo\nAW005\nAW201\n"), 0o644)
+	r := run(t, Env{}, "scan", dir, "--ignore-file", ignore)
+	if r.code != ExitOK || !strings.Contains(r.out, "suppressed") {
+		t.Errorf("ignore file: %+v", r)
+	}
+	if r := run(t, Env{}, "scan", dir, "--fail-on", "none"); r.code != ExitOK {
+		t.Errorf("--fail-on none: %d", r.code)
+	}
+	if r := run(t, Env{}, "scan", dir, "--format", "yaml"); r.code != ExitUsage {
+		t.Errorf("bad format: %d", r.code)
+	}
+}
+
+func TestWebTarget(t *testing.T) {
+	dir, _ := demo(t)
+	web := httptest.NewServer(http.FileServer(http.Dir(filepath.Join(dir, "web", "dist"))))
+	defer web.Close()
+	r := run(t, Env{}, "scan", web.URL+"/", "--allow-http", "--format", "json", "--fail-on", "none")
+	if r.code != ExitOK {
+		t.Fatalf("web scan: %+v", r)
+	}
+	rep := parse(t, r.out)
+	if !rep.has("AW005", "critical") || !rep.has("AW050", "info") {
+		t.Errorf("web scan missed bundle findings: %s", r.out)
+	}
+}
+
+func TestRules(t *testing.T) {
+	r := run(t, Env{}, "rules")
+	if r.code != 0 || !strings.Contains(r.out, "AW301") {
+		t.Fatalf("rules: %+v", r)
+	}
+}

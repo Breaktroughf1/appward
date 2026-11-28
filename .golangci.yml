@@ -1,0 +1,30 @@
+version: "2"
+linters:
+  default: standard
+  enable:
+    - gosec
+    - misspell
+    - revive
+    - unconvert
+    - errorlint
+  settings:
+    errcheck:
+      exclude-functions:
+        - fmt.Fprint
+        - fmt.Fprintf
+        - fmt.Fprintln
+        - (io.Writer).Write
+        - (*os.File).Close
+        - (io.ReadCloser).Close
+        - os.Remove
+    gosec:
+      excludes:
+        - G304 # reading user-supplied file paths is the CLI's job
+        - G306 # lockfile and signed cards are meant to be world-readable (0644)
+        - G104 # duplicate of errcheck, which is configured above
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters: [errcheck, gosec]
+formatters:
+  enable: [gofmt, goimports]
