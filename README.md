@@ -1,5 +1,9 @@
 # Appward
 
+[![ci](https://github.com/Breaktroughf1/appward/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Breaktroughf1/appward/actions/workflows/ci.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Breaktroughf1/appward/badge)](https://scorecard.dev/viewer/?uri=github.com/Breaktroughf1/appward)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
 **Your app's blast radius, before your users find it.**
 
 Appward reads what you actually ship: web bundles, Android APK/AAB/XAPK and iOS IPA files. It finds every key and backend identifier inside them and tells you what each one can reach.

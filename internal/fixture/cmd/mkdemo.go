@@ -17,7 +17,7 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "demo.apk"), apk, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "demo.apk"), apk, 0o644); err != nil { //nolint:gosec // developer tool; dir is the maintainer's own argument
 		panic(err)
 	}
 }

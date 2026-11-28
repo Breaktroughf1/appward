@@ -90,7 +90,13 @@ func APK() ([]byte, Values, error) {
 	var dex bytes.Buffer
 	dex.WriteString("dex\n035\x00")
 	for _, s := range []string{"Lcom/demo/Api;", "https://" + SupabaseRef + ".supabase.co", v.ServiceJWT, v.StripeLive, "onCreate"} {
-		dex.WriteByte(byte(len(s)))
+		for n := uint(len(s)); ; n >>= 7 { // ULEB128 length, as in a real dex string_data_item
+			if n < 0x80 {
+				dex.WriteByte(byte(n))
+				break
+			}
+			dex.WriteByte(byte(n&0x7f) | 0x80)
+		}
 		dex.WriteString(s)
 		dex.WriteByte(0)
 	}
