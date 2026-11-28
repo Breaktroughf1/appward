@@ -29,11 +29,15 @@ sboms:
   - artifacts: archive # CycloneDX/SPDX SBOM per archive via syft
 
 signs:
-  - cmd: cosign
-    signature: "${artifact}.sig"
-    certificate: "${artifact}.pem"
-    args: ["sign-blob", "--yes", "--output-signature=${signature}", "--output-certificate=${certificate}", "${artifact}"]
+  - id: cosign
     artifacts: checksum
+    cmd: cosign
+    signature: "${artifact}.sigstore.json"
+    args:
+      - sign-blob
+      - --bundle=${signature}
+      - ${artifact}
+      - --yes
 
 changelog:
   use: github

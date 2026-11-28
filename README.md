@@ -149,6 +149,22 @@ make demo    # writes a deliberately vulnerable demo app to ./demo
 
 All test credentials are fake and assembled at runtime, so no secret-shaped strings are committed.
 
+## Verifying a release
+
+```bash
+cosign verify-blob --bundle checksums.txt.sigstore.json \
+  --certificate-identity "https://github.com/Breaktroughf1/appward/.github/workflows/release.yml@refs/tags/vX.Y.Z" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com checksums.txt
+```
+
+```bash
+sha256sum --ignore-missing -c checksums.txt
+```
+
+```bash
+gh attestation verify appward_X.Y.Z_linux_amd64.tar.gz --repo Breaktroughf1/appward
+```
+
 ## License
 
 Apache-2.0
