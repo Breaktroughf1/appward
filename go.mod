@@ -1,4 +1,4 @@
-module github.com/BreaktroughF1/appward
+module github.com/Breaktroughf1/appward
 
 go 1.27.0
 

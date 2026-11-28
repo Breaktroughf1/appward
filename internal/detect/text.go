@@ -5,8 +5,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/BreaktroughF1/appward/internal/finding"
-	"github.com/BreaktroughF1/appward/internal/source"
+	"github.com/Breaktroughf1/appward/internal/finding"
+	"github.com/Breaktroughf1/appward/internal/source"
 )
 
 // MinRun is the shortest printable run extracted from binaries.

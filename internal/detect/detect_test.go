@@ -7,8 +7,8 @@ import (
 	"testing"
 	"unicode/utf16"
 
-	"github.com/BreaktroughF1/appward/internal/finding"
-	"github.com/BreaktroughF1/appward/internal/source"
+	"github.com/Breaktroughf1/appward/internal/finding"
+	"github.com/Breaktroughf1/appward/internal/source"
 )
 
 func scan(t *testing.T, name, text string, binary bool) *Inventory {

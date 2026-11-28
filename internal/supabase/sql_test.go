@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/BreaktroughF1/appward/internal/finding"
+	"github.com/Breaktroughf1/appward/internal/finding"
 )
 
 const migration = `

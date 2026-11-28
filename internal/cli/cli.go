@@ -15,12 +15,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/BreaktroughF1/appward/internal/detect"
-	"github.com/BreaktroughF1/appward/internal/finding"
-	"github.com/BreaktroughF1/appward/internal/probe"
-	"github.com/BreaktroughF1/appward/internal/report"
-	"github.com/BreaktroughF1/appward/internal/source"
-	"github.com/BreaktroughF1/appward/internal/supabase"
+	"github.com/Breaktroughf1/appward/internal/detect"
+	"github.com/Breaktroughf1/appward/internal/finding"
+	"github.com/Breaktroughf1/appward/internal/probe"
+	"github.com/Breaktroughf1/appward/internal/report"
+	"github.com/Breaktroughf1/appward/internal/source"
+	"github.com/Breaktroughf1/appward/internal/supabase"
 )
 
 // Exit codes.

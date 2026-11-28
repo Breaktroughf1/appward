@@ -7,7 +7,7 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/BreaktroughF1/appward/internal/finding"
+	"github.com/Breaktroughf1/appward/internal/finding"
 )
 
 // Rule IDs for credentials found in client code. AW0xx are secrets that must

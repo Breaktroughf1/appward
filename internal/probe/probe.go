@@ -28,9 +28,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/BreaktroughF1/appward/internal/detect"
-	"github.com/BreaktroughF1/appward/internal/finding"
-	"github.com/BreaktroughF1/appward/internal/supabase"
+	"github.com/Breaktroughf1/appward/internal/detect"
+	"github.com/Breaktroughf1/appward/internal/finding"
+	"github.com/Breaktroughf1/appward/internal/supabase"
 )
 
 // Rules for verified exposures.

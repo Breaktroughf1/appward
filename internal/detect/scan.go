@@ -5,7 +5,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/BreaktroughF1/appward/internal/finding"
+	"github.com/Breaktroughf1/appward/internal/finding"
 )
 
 // MaxLocations caps how many locations a finding records.

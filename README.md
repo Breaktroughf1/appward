@@ -48,7 +48,7 @@ Firebase / Google Cloud
 ## Install
 
 ```bash
-go install github.com/BreaktroughF1/appward/cmd/appward@latest
+go install github.com/Breaktroughf1/appward/cmd/appward@latest
 ```
 
 Appward is a single static binary with no third-party dependencies (Go standard library only). Releases are signed with cosign and come with SLSA provenance and an SBOM.
@@ -91,7 +91,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: npm ci && npm run build
-      - uses: BreaktroughF1/appward@v1   # pin to a commit SHA in production
+      - uses: Breaktroughf1/appward@v1   # pin to a commit SHA in production
         with:
           targets: dist
           args: --migrations supabase/migrations

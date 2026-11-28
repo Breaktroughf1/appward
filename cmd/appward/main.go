@@ -4,7 +4,7 @@ package main
 import (
 	"os"
 
-	"github.com/BreaktroughF1/appward/internal/cli"
+	"github.com/Breaktroughf1/appward/internal/cli"
 )
 
 func main() {

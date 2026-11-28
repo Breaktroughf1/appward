@@ -12,7 +12,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/BreaktroughF1/appward/internal/fixture"
+	"github.com/Breaktroughf1/appward/internal/fixture"
 )
 
 type res struct {

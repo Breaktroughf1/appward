@@ -10,7 +10,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/BreaktroughF1/appward/internal/finding"
+	"github.com/Breaktroughf1/appward/internal/finding"
 )
 
 // Rules for static RLS analysis.

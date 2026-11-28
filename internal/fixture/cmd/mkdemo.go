@@ -5,7 +5,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/BreaktroughF1/appward/internal/fixture"
+	"github.com/Breaktroughf1/appward/internal/fixture"
 )
 
 func main() {

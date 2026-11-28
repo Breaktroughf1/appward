@@ -10,7 +10,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/BreaktroughF1/appward/internal/finding"
+	"github.com/Breaktroughf1/appward/internal/finding"
 )
 
 // Formats lists supported output formats.
@@ -382,7 +382,7 @@ func writeSARIF(w io.Writer, r *Report) error {
 		"$schema": "https://json.schemastore.org/sarif-2.1.0.json", "version": "2.1.0",
 		"runs": []any{map[string]any{
 			"tool": map[string]any{"driver": map[string]any{"name": "appward", "version": r.Version,
-				"informationUri": "https://github.com/BreaktroughF1/appward", "rules": rules}},
+				"informationUri": "https://github.com/Breaktroughf1/appward", "rules": rules}},
 			"results": results,
 		}},
 	}
