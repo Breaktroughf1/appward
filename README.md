@@ -98,7 +98,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: npm ci && npm run build
-      - uses: Breaktroughf1/appward@v0.1.0   # pin to the release commit SHA in production
+      - uses: Breaktroughf1/appward@v0.1.1   # pin to the release commit SHA in production
         with:
           targets: dist
           args: --migrations supabase/migrations

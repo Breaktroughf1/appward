@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.1.1 — 2026-12-04
+
+### Changed
+- The GitHub Action is now named "Appward Scan" so it can be listed on GitHub Marketplace, where the name "Appward" belongs to an existing account. Workflows that use `Breaktroughf1/appward@…` are unaffected, and the CLI and its npm and PyPI packages are unchanged.
+
 ## v0.1.0 — 2026-11-28
 
 First release.
