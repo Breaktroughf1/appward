@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- The npm package is published as `@breaktroughf1/appward` under the Breaktroughf1 npm organization (`npx @breaktroughf1/appward`). The command it installs is still `appward`; the PyPI, Homebrew, Go and container names are unchanged.
+
 ## v0.1.1 — 2026-12-04
 
 ### Changed

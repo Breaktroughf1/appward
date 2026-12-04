@@ -90,7 +90,7 @@ jobs:
         env:
           VERSION: ${{ needs.build.outputs.version }}
         run: |
-          mkdir t && tar -xzf out/npm/appward-*.tgz -C t
+          mkdir t && tar -xzf out/npm/breaktroughf1-appward-*.tgz -C t
           out="$(node t/package/bin/appward.js version)"
           echo "$out"; test "$out" = "appward v${VERSION}"
       - name: PyPI package runs the verified binary
@@ -110,7 +110,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: npm
-      url: https://www.npmjs.com/package/appward
+      url: https://www.npmjs.com/package/@breaktroughf1/appward
     permissions:
       contents: read
       id-token: write   # npm trusted publishing (OIDC); provenance is automatic
@@ -128,10 +128,10 @@ jobs:
       - name: Publish (skipped when this version is already on npm)
         shell: bash
         run: |
-          tgz=$(ls out/npm/appward-*.tgz)
-          version=${tgz##*/appward-}; version=${version%.tgz}
-          if npm view "appward@${version}" version >/dev/null 2>&1; then
-            echo "::notice::appward@${version} is already on npm; nothing to publish"
+          tgz=$(ls out/npm/breaktroughf1-appward-*.tgz)
+          version=${tgz##*/breaktroughf1-appward-}; version=${version%.tgz}
+          if npm view "@breaktroughf1/appward@${version}" version >/dev/null 2>&1; then
+            echo "::notice::@breaktroughf1/appward@${version} is already on npm; nothing to publish"
             exit 0
           fi
           npm publish "$tgz" --access public

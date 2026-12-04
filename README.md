@@ -50,7 +50,7 @@ Firebase / Google Cloud
 | Channel | Command |
 |---|---|
 | Homebrew | `brew install breaktroughf1/tap/appward` |
-| npm | `npx appward scan dist/` |
+| npm | `npx @breaktroughf1/appward scan dist/` |
 | PyPI | `uvx appward scan dist/` or `pipx install appward` |
 | Go | `go install github.com/Breaktroughf1/appward/cmd/appward@latest` |
 | Container | `docker run --rm -v "$PWD:/src:ro" ghcr.io/breaktroughf1/appward version` |

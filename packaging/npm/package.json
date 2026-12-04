@@ -1,5 +1,5 @@
 {
-  "name": "appward",
+  "name": "@breaktroughf1/appward",
   "version": "0.0.0",
   "description": "Find the keys and backends shipped inside web, Android and iOS apps, and what each one can reach (installs the signed appward binary)",
   "keywords": [
