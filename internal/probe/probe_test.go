@@ -173,7 +173,9 @@ func TestAWSLivePair(t *testing.T) {
 	}
 }
 
-func TestAWSRejectedPair(t *testing.T) {
+func TestAWSFailedPairLeavesUnknown(t *testing.T) {
+	// A 403 SignatureDoesNotMatch for a guessed pair does not prove
+	// either member invalid: the halves may simply not belong together.
 	body := `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">` +
 		`<Error><Type>Sender</Type><Code>SignatureDoesNotMatch</Code>` +
 		`<Message>signature mismatch</Message></Error>` +
@@ -185,15 +187,69 @@ func TestAWSRejectedPair(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, fp := range []string{"idfp", "secretfp"} {
-		if live[fp] != Rejected {
-			t.Errorf("%s liveness = %v, want Rejected", fp, live[fp])
+		if live[fp] != Unknown {
+			t.Errorf("%s liveness = %v, want Unknown", fp, live[fp])
 		}
 		if _, ok := identities[fp]; ok {
-			t.Errorf("%s identity present for rejected pair: %+v", fp, identities[fp])
+			t.Errorf("%s identity present for failed pair: %+v", fp, identities[fp])
 		}
 	}
 	if hits.Load() != 1 {
 		t.Errorf("STS hits = %d, want 1", hits.Load())
+	}
+}
+
+func TestAWSASIAKeyIDSkipped(t *testing.T) {
+	// ASIA temporary credentials need a session token this probe does
+	// not have; they must be left Unknown with no request sent.
+	p, hits, _ := fakeSTS(t, http.StatusOK, callerIdentityXML)
+	id, secret := fakeAWSPair()
+	id.Value = "ASIA" + id.Value[4:]
+	live, identities, err := p.AWS(context.Background(), []detect.Secret{id, secret})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(live) != 0 || len(identities) != 0 {
+		t.Errorf("ASIA pair: got liveness %v identities %v, want empty (Unknown)", live, identities)
+	}
+	if hits.Load() != 0 {
+		t.Errorf("STS hits = %d, want 0 for ASIA key ID", hits.Load())
+	}
+}
+
+func TestAWSLiveAfterFailedPair(t *testing.T) {
+	// First guessed secret fails; the correct pairing must still go Live,
+	// and the wrong secret stays Unknown.
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hits.Add(1) == 1 {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		_, _ = w.Write([]byte(callerIdentityXML))
+	}))
+	t.Cleanup(srv.Close)
+	u, _ := url.Parse(srv.URL)
+	p := New()
+	p.Delay = 0
+	p.Client = &http.Client{Transport: rewriteTransport{u}}
+
+	id, good := fakeAWSPair()
+	bad := good
+	bad.Fingerprint = "badsecretfp"
+	bad.Value = strings.Repeat("zY9xW7vU5tS3rQ1pO8nM", 2)
+	live, _, err := p.AWS(context.Background(), []detect.Secret{id, bad, good})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if live["idfp"] != Live || live["secretfp"] != Live {
+		t.Errorf("correct pair liveness = %v secretfp, %v idfp; want Live", live["secretfp"], live["idfp"])
+	}
+	if live["badsecretfp"] != Unknown {
+		t.Errorf("wrong secret liveness = %v, want Unknown", live["badsecretfp"])
+	}
+	if hits.Load() != 2 {
+		t.Errorf("STS hits = %d, want 2", hits.Load())
 	}
 }
 

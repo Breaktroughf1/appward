@@ -39,9 +39,12 @@ type AWSIdentity struct {
 //
 // A Secret carries no location, so pairing cannot use proximity: each access
 // key ID is tried against each not-yet-live secret until one is accepted.
-// Results are keyed by fingerprint for both members of a live or rejected
-// pair; fingerprints that were only ever rejected are Rejected, and a key
-// with no matching counterpart is left Unknown (no request is sent).
+// Results are keyed by fingerprint for both members of a live pair. A failed
+// guessed pair (e.g. a signature mismatch) says nothing about either member
+// individually — the two halves may simply not belong together — so members
+// of a failed pair are left Unknown, never Rejected. Only a success proves
+// both halves live. Temporary ASIA key IDs are skipped entirely: they need
+// a session token this probe does not have, so they stay Unknown too.
 //
 // This runs only when the caller runs it; the CLI calls it solely under
 // --probe --i-own-this.
@@ -67,16 +70,14 @@ func (p *Prober) awsCheck(ctx context.Context, secrets []detect.Secret) (map[str
 	if len(keyIDs) == 0 || len(secretKeys) == 0 {
 		return liveness, identities, nil
 	}
-	rejected := map[string]bool{}
 	liveSecrets := map[string]bool{}
-	finalize := func() {
-		for fp := range rejected {
-			if liveness[fp] != Live {
-				liveness[fp] = Rejected
-			}
-		}
-	}
 	for _, id := range keyIDs {
+		// ASIA key IDs are temporary credentials: AWS requires their
+		// session token, which is neither stored nor signed here. Skip
+		// them (leaving both members Unknown) and probe only AKIA pairs.
+		if !strings.HasPrefix(id.Value, "AKIA") {
+			continue
+		}
 		if liveness[id.Fingerprint] == Live {
 			continue
 		}
@@ -86,7 +87,6 @@ func (p *Prober) awsCheck(ctx context.Context, secrets []detect.Secret) (map[str
 			}
 			status, identity, err := p.stsGetCallerIdentity(ctx, id.Value, secret.Value)
 			if errors.Is(err, errBudget) {
-				finalize()
 				return liveness, identities, err
 			}
 			switch {
@@ -100,16 +100,19 @@ func (p *Prober) awsCheck(ctx context.Context, secrets []detect.Secret) (map[str
 					identities[id.Fingerprint] = identity
 					identities[secret.Fingerprint] = identity
 				}
-			case status == http.StatusUnauthorized || status == http.StatusForbidden:
-				rejected[id.Fingerprint] = true
-				rejected[secret.Fingerprint] = true
+			default:
+				// A 401/403 (e.g. SignatureDoesNotMatch) only condemns
+				// this guessed pairing, not either member: the access
+				// key ID and the secret may each be valid but belong
+				// to different keys. Leave both Unknown so a later
+				// pairing can still prove Live, and so the CLI keeps
+				// their static severity.
 			}
 			if liveness[id.Fingerprint] == Live {
 				break // this key ID is paired; do not try it against other secrets
 			}
 		}
 	}
-	finalize()
 	return liveness, identities, nil
 }
 

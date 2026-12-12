@@ -311,6 +311,57 @@ func TestAWSProbeOnlyWithProbeFlag(t *testing.T) {
 	}
 }
 
+func TestAWSProbeDoesNotStarveTokenChecks(t *testing.T) {
+	// With a budget of 1, the existing bare-token check (OpenAI) must
+	// run before AWS pairing, and the unprobed AWS findings must keep
+	// their static severity.
+	dir := t.TempDir()
+	accessKey := "AKIA" + "DEMO" + "1234" + "ABCD" + "5678"
+	secretKey := strings.Repeat("aB3dE5gH7jK9mN2pQ8sT", 2)
+	openAI := "sk-proj-" + strings.Repeat("aB3dE5gH7jK9mN2pQ8sT", 3)
+	content := "AWS_ACCESS_KEY_ID=" + accessKey + "\nAWS_SECRET_ACCESS_KEY=" + secretKey +
+		"\nOPENAI_API_KEY=" + openAI + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "mixed.env"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stsHits, openAIHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Host {
+		case "sts.amazonaws.com":
+			stsHits.Add(1)
+			_, _ = w.Write([]byte(`<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">` +
+				`<GetCallerIdentityResult><Arn>arn:aws:iam::123456789012:user/demo-user</Arn>` +
+				`<Account>123456789012</Account></GetCallerIdentityResult></GetCallerIdentityResponse>`))
+		case "api.openai.com":
+			openAIHits.Add(1)
+			w.WriteHeader(401)
+		default:
+			t.Errorf("unexpected probe host %s", r.Host)
+			w.WriteHeader(404)
+		}
+	}))
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	env := Env{ProbeClient: &http.Client{Transport: rewrite{u}}}
+	r := run(t, env, "scan", dir, "--probe", "--i-own-this", "--probe-budget", "1", "--format", "json")
+	if r.code != ExitPolicy {
+		t.Fatalf("exit %d: %s %s", r.code, r.out, r.err)
+	}
+	rep := parse(t, r.out)
+	if !rep.has("AW005", "low") {
+		t.Errorf("OpenAI token not checked/rejected first: %s", r.out)
+	}
+	if !rep.has("AW008", "high") || !rep.has("AW004", "critical") {
+		t.Errorf("unresolved AWS findings lost static severity: %s", r.out)
+	}
+	if openAIHits.Load() != 1 {
+		t.Errorf("OpenAI hits = %d, want 1", openAIHits.Load())
+	}
+	if stsHits.Load() != 0 {
+		t.Errorf("STS hits = %d, want 0 (budget spent on token check first)", stsHits.Load())
+	}
+}
+
 func TestIgnoreAndThreshold(t *testing.T) {
 	dir, _ := demo(t)
 	ignore := filepath.Join(dir, ".ignore")

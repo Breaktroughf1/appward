@@ -213,14 +213,17 @@ func cmdScan(args []string, env Env) error {
 		if err != nil {
 			rep.ProbeErrors = append(rep.ProbeErrors, err.Error())
 		}
-		// AWS pairs are checked separately so the report can name the
-		// account and ARN type; Secrets is given only the bare tokens so
-		// no pair is probed twice. This whole block runs only with --probe.
-		awsLive, awsIdent, err := p.AWS(ctx, inv.Secrets)
+		// Bare-token checks run before AWS pairing: AWS search can try
+		// many combinations, and must not consume the budget that token
+		// checks would have had. AWS pairs are then checked separately
+		// so the report can name the account and ARN type; Secrets is
+		// given only the bare tokens so no pair is probed twice. This
+		// whole block runs only with --probe.
+		live, err := p.Secrets(ctx, withoutAWS(inv.Secrets))
 		if err != nil {
 			rep.ProbeErrors = append(rep.ProbeErrors, err.Error())
 		}
-		live, err := p.Secrets(ctx, withoutAWS(inv.Secrets))
+		awsLive, awsIdent, err := p.AWS(ctx, inv.Secrets)
 		if err != nil {
 			rep.ProbeErrors = append(rep.ProbeErrors, err.Error())
 		}
@@ -247,6 +250,11 @@ func cmdScan(args []string, env Env) error {
 				all[i].Probed = true
 				all[i].Detail = joinDetail(all[i].Detail, "verified live: the provider accepted this key")
 			case probe.Rejected:
+				if all[i].Provider == "aws" {
+					// A failed guessed AWS pair does not prove either
+					// member invalid; keep the static severity.
+					continue
+				}
 				all[i].Probed = true
 				all[i].SetSeverity(finding.Low)
 				all[i].Detail = joinDetail(all[i].Detail, "rejected by the provider (revoked or invalid); remove it from the build")
