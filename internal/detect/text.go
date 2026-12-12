@@ -16,6 +16,7 @@ const MinRun = 6
 type Doc struct {
 	Name       string
 	Text       string
+	artifactID string // unique source identity, if the walker assigned one
 	binary     bool
 	runs       []run // binary: maps text positions back to file offsets
 	lineStarts []int // text: start index of each line
@@ -29,7 +30,7 @@ type run struct {
 
 // Prepare converts an artifact into scannable text.
 func Prepare(a source.Artifact) *Doc {
-	d := &Doc{Name: a.Name, binary: a.Binary}
+	d := &Doc{Name: a.Name, artifactID: a.ID, binary: a.Binary}
 	if !a.Binary {
 		d.Text = string(a.Data)
 		d.lineStarts = []int{0}
@@ -94,7 +95,7 @@ func Prepare(a source.Artifact) *Doc {
 
 // Locate maps a text index to a location.
 func (d *Doc) Locate(idx int) finding.Location {
-	loc := finding.Location{Artifact: d.Name}
+	loc := finding.Location{Artifact: d.Name, ArtifactID: d.artifactID}
 	if d.binary {
 		i := sort.Search(len(d.runs), func(i int) bool { return d.runs[i].textStart > idx }) - 1
 		if i >= 0 {

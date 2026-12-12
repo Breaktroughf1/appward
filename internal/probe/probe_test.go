@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -441,6 +442,115 @@ func TestAWSUnrelatedArtifactsNoRequests(t *testing.T) {
 	}
 	if len(live) != 0 {
 		t.Errorf("unrelated artifacts probed: %v", live)
+	}
+}
+
+// TestAWSSameDisplayNameDifferentIDsNotPaired verifies grouping uses the
+// unique artifact identity, not the display name: halves from two
+// distinct artifacts that share a name never pair, while halves sharing
+// one identity pair even under different display labels.
+func TestAWSSameDisplayNameDifferentIDsNotPaired(t *testing.T) {
+	p, hits, _ := fakeSTS(t, http.StatusOK, callerIdentityXML)
+	p.Delay = 0
+	id, _ := fakeAWSPair()
+	id.Location = finding.Location{Artifact: "dup.env", ArtifactID: "art-1"}
+	id.Artifacts = []string{"dup.env"}
+	id.ArtifactIDs = []string{"art-1"}
+	_, secret := fakeAWSPair()
+	secret.Location = finding.Location{Artifact: "dup.env", ArtifactID: "art-2"}
+	secret.Artifacts = []string{"dup.env"}
+	secret.ArtifactIDs = []string{"art-2"}
+	live, _, err := p.AWS(context.Background(), []detect.Secret{id, secret})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hits.Load() != 0 {
+		t.Errorf("STS hits = %d, want 0 (same display name, different artifacts)", hits.Load())
+	}
+	if len(live) != 0 {
+		t.Errorf("same-name different-artifact pair probed: %v", live)
+	}
+
+	// Same identity, different display labels still pairs.
+	id2, _ := fakeAWSPair()
+	id2.Location = finding.Location{Artifact: "one.env", ArtifactID: "art-9"}
+	id2.ArtifactIDs = []string{"art-9"}
+	_, secret2 := fakeAWSPair()
+	secret2.Location = finding.Location{Artifact: "two.env", ArtifactID: "art-9"}
+	secret2.ArtifactIDs = []string{"art-9"}
+	live, _, err = p.AWS(context.Background(), []detect.Secret{id2, secret2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hits.Load() != 1 {
+		t.Errorf("STS hits = %d, want 1 (shared artifact identity)", hits.Load())
+	}
+	if live["idfp"] != Live || live["secretfp"] != Live {
+		t.Errorf("shared-identity pair not live: %v", live)
+	}
+}
+
+// TestAWSTruncatedBodyLeavesUnknown verifies an STS 200 whose body is cut
+// short before the declared Content-Length surfaces as a read error: the
+// interrupted pair stays Unknown, the AWS phase stops, and an earlier
+// successful pair keeps its Live result and identity.
+func TestAWSTruncatedBodyLeavesUnknown(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if hits.Add(1) == 1 {
+			_, _ = w.Write([]byte(callerIdentityXML))
+			return
+		}
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Error("test server connection cannot be hijacked")
+			return
+		}
+		conn, buf, err := hj.Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		// Promise more bytes than we send, then close: the client sees
+		// io.ErrUnexpectedEOF while reading the body.
+		fmt.Fprintf(buf, "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: %d\r\n\r\n%s",
+			len(callerIdentityXML)+64, callerIdentityXML)
+		_ = buf.Flush()
+		_ = conn.Close()
+	}))
+	t.Cleanup(srv.Close)
+	u, _ := url.Parse(srv.URL)
+	p := New()
+	p.Delay = 0
+	p.Client = &http.Client{Transport: rewriteTransport{u}}
+
+	id1, secret1 := fakeAWSPair()
+	id1.Fingerprint, secret1.Fingerprint = "id1", "sec1"
+	_, secret2 := fakeAWSPair()
+	secret2.Fingerprint = "sec2"
+	id2, _ := fakeAWSPair()
+	id2.Fingerprint = "id2"
+	live, identities, err := p.AWS(context.Background(), []detect.Secret{id1, secret1, id2, secret2})
+	if err == nil {
+		t.Fatal("want body-read error returned, got nil")
+	}
+	if !errors.Is(err, io.ErrUnexpectedEOF) && !strings.Contains(err.Error(), "unexpected EOF") {
+		t.Errorf("error = %v, want unexpected EOF", err)
+	}
+	if live["id1"] != Live || live["sec1"] != Live {
+		t.Errorf("earlier successful pair lost: %v", live)
+	}
+	if identities["id1"].AccountID != "123456789012" || identities["id1"].ARNType != "user" {
+		t.Errorf("earlier identity lost: %+v", identities["id1"])
+	}
+	if live["id2"] != Unknown || live["sec2"] != Unknown {
+		t.Errorf("truncated pair marked: %v, want Unknown", live)
+	}
+	if _, ok := identities["id2"]; ok {
+		t.Errorf("truncated pair got identity: %+v", identities["id2"])
+	}
+	if hits.Load() != 2 {
+		t.Errorf("STS hits = %d, want 2 (stop after read error)", hits.Load())
 	}
 }
 

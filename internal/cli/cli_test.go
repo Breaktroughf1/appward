@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"archive/zip"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -414,6 +415,67 @@ func TestAWSProbeDoesNotStarveTokenChecks(t *testing.T) {
 		t.Errorf("STS hits = %d, want 0 (budget spent on token check first)", stsHits.Load())
 	}
 }
+
+// TestAWSProbeDuplicateArchiveEntryNamesNotPaired verifies two archive
+// entries with the same display name but different content (one half of
+// the pair in each) never trigger an STS request: pairing follows the
+// unique artifact identity assigned by the walker, not the name.
+func TestAWSProbeDuplicateArchiveEntryNamesNotPaired(t *testing.T) {
+	dir := t.TempDir()
+	accessKey := "AKIA" + "DEMO" + "1234" + "ABCD" + "5678"
+	secretKey := strings.Repeat("aB3dE5gH7jK9mN2pQ8sT", 2)
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for _, content := range []string{
+		"AWS_ACCESS_KEY_ID=" + accessKey + "\n",
+		"AWS_SECRET_ACCESS_KEY=" + secretKey + "\n",
+	} {
+		w, err := zw.Create("dup.env")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(content)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "app.zip"), buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stsHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		stsHits.Add(1)
+		_, _ = w.Write([]byte(callerIdentity))
+	}))
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	env := Env{ProbeClient: &http.Client{Transport: rewrite{u}}}
+	r := run(t, env, "scan", dir, "--probe", "--i-own-this", "--format", "json")
+	if r.code != ExitPolicy {
+		t.Fatalf("exit %d: %s %s", r.code, r.out, r.err)
+	}
+	if got := stsHits.Load(); got != 0 {
+		t.Errorf("STS hits = %d, want 0 (halves in distinct same-name entries)", got)
+	}
+	rep := parse(t, r.out)
+	if !rep.has("AW008", "high") || !rep.has("AW004", "critical") {
+		t.Errorf("duplicate-name entries lost static AWS findings: %s", r.out)
+	}
+	for _, f := range rep.Findings {
+		if f.Probed {
+			t.Errorf("finding from distinct same-name entry marked probed: %+v", f)
+		}
+	}
+	if strings.Contains(r.out, "123456789012") {
+		t.Errorf("report includes STS account for unpaired halves:\n%s", r.out)
+	}
+}
+
+const callerIdentity = `<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">` +
+	`<GetCallerIdentityResult><Arn>arn:aws:iam::123456789012:user/demo-user</Arn>` +
+	`<Account>123456789012</Account></GetCallerIdentityResult></GetCallerIdentityResponse>`
 
 type failingRoundTripper struct{ calls *atomic.Int32 }
 

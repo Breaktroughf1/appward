@@ -106,7 +106,15 @@ func (p *Prober) send(ctx context.Context, req *http.Request) (int, http.Header,
 		return 0, nil, nil, err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	// Propagate body-read failures instead of dropping them: a response
+	// truncated before its declared Content-Length (io.ErrUnexpectedEOF)
+	// must not be treated as a complete body. For STS that means the
+	// caller leaves the pair Unknown and stops the AWS phase rather than
+	// marking it Live on an unreadable identity response.
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	if err != nil {
+		return resp.StatusCode, resp.Header, body, err
+	}
 	return resp.StatusCode, resp.Header, body, nil
 }
 

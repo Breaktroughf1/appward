@@ -41,7 +41,10 @@ type AWSIdentity struct {
 // artifact (using every artifact either credential appears in), so a scan
 // authorized for one target cannot authenticate to STS with a stray
 // credential pair from bundled or mixed inputs and include that
-// account's identity in the report. Candidates are grouped by artifact
+// account's identity in the report. Grouping is by unique artifact
+// identity, not display name: an archive can hold two distinct entries
+// with the same name, and halves from different entries never pair.
+// Candidates are grouped by artifact
 // before pairing, so unrelated artifacts never trigger a Cartesian-product
 // scan. Results are keyed by fingerprint for both
 // members of a live pair. A failed guessed pair (e.g. a signature mismatch)
@@ -97,12 +100,12 @@ func (p *Prober) awsCheck(ctx context.Context, secrets []detect.Secret) (map[str
 			if !strings.HasPrefix(s.Value, "AKIA") {
 				continue
 			}
-			for _, artifact := range secretArtifacts(s) {
+			for _, artifact := range secretArtifactKeys(s) {
 				g := groupFor(artifact)
 				g.keyIDs = append(g.keyIDs, s)
 			}
 		case detect.RuleCloudSecret:
-			for _, artifact := range secretArtifacts(s) {
+			for _, artifact := range secretArtifactKeys(s) {
 				g := groupFor(artifact)
 				g.secrets = append(g.secrets, s)
 			}
@@ -172,12 +175,18 @@ func (p *Prober) awsCheck(ctx context.Context, secrets []detect.Secret) (map[str
 	return liveness, identities, nil
 }
 
-// secretArtifacts returns every artifact a secret appears in, deduplicated
-// in first-seen order. It unions Artifacts, Locations and the (first-seen)
-// Location recorded by the scanner; secrets constructed without any
-// location information fall back to the single empty artifact, preserving
-// the previous behaviour of pairing them with each other.
-func secretArtifacts(s detect.Secret) []string {
+// secretArtifactKeys returns the grouping keys for every artifact a
+// secret appears in, deduplicated in first-seen order. When the secret
+// carries unique artifact identities (ArtifactIDs, or ArtifactID on any
+// location) those IDs are the keys, so distinct archive entries that
+// share a display name stay in different groups. Only secrets built
+// without any artifact ID fall back to display names (Artifacts,
+// Locations and the first-seen Location); secrets with no location
+// information at all fall back to the single empty artifact, preserving
+// the previous behaviour of pairing them with each other. A secret with
+// IDs never groups by name, so it cannot pair with a name-only secret
+// that merely shares a display label.
+func secretArtifactKeys(s detect.Secret) []string {
 	seen := map[string]bool{}
 	var out []string
 	add := func(a string) {
@@ -185,6 +194,16 @@ func secretArtifacts(s detect.Secret) []string {
 			seen[a] = true
 			out = append(out, a)
 		}
+	}
+	for _, id := range s.ArtifactIDs {
+		add(id)
+	}
+	for _, loc := range s.Locations {
+		add(loc.ArtifactID)
+	}
+	add(s.Location.ArtifactID)
+	if len(out) > 0 {
+		return out
 	}
 	for _, a := range s.Artifacts {
 		add(a)

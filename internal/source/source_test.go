@@ -72,6 +72,48 @@ func TestZipBombLimit(t *testing.T) {
 	}
 }
 
+// TestDuplicateEntryNamesGetDistinctIDs verifies two archive entries
+// sharing a display name still carry distinct artifact IDs, so downstream
+// pairing can tell them apart while reports keep showing the same name.
+func TestDuplicateEntryNamesGetDistinctIDs(t *testing.T) {
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for _, data := range []string{"first", "second"} {
+		w, err := zw.Create("dup.env")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	p := filepath.Join(dir, "app.zip")
+	if err := os.WriteFile(p, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var got []Artifact
+	w := &Walker{Limits: DefaultLimits, Warn: func(string) {}}
+	if err := w.Walk(context.Background(), p, func(a Artifact) error {
+		got = append(got, a)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("artifacts = %d, want 2 duplicate-name entries", len(got))
+	}
+	if got[0].Name != got[1].Name {
+		t.Fatalf("names = %q, %q, want identical display names", got[0].Name, got[1].Name)
+	}
+	if got[0].ID == "" || got[1].ID == "" || got[0].ID == got[1].ID {
+		t.Errorf("IDs = %q, %q, want two distinct non-empty IDs", got[0].ID, got[1].ID)
+	}
+}
+
 func TestBinaryDetection(t *testing.T) {
 	if isBinary([]byte("const a = 'é';")) {
 		t.Error("UTF-8 text detected as binary")
