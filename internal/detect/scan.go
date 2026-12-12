@@ -17,6 +17,9 @@ type Secret struct {
 	Provider    string
 	Value       string
 	Fingerprint string
+	// Location is where the secret was first detected; AWS pairing is scoped
+	// to credentials sharing an artifact.
+	Location finding.Location
 }
 
 // SupabaseProject is a Supabase backend referenced by the app.
@@ -170,7 +173,7 @@ func (s *Scanner) record(id, provider, title, v string, sev finding.Severity, lo
 		nf.Fingerprint = finding.Fingerprint(id, v)
 		s.hits[key] = &nf
 		s.order = append(s.order, key)
-		s.secrets[key] = Secret{RuleID: id, Provider: provider, Value: v, Fingerprint: nf.Fingerprint}
+		s.secrets[key] = Secret{RuleID: id, Provider: provider, Value: v, Fingerprint: nf.Fingerprint, Location: loc}
 		f = &nf
 	}
 	if len(f.Locations) < MaxLocations {

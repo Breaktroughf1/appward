@@ -37,14 +37,20 @@ type AWSIdentity struct {
 // AWS checks AWS key pairs found together (AW008 access key ID plus the AW004
 // AWS secret access key) with a signed STS GetCallerIdentity request.
 //
-// A Secret carries no location, so pairing cannot use proximity: each access
-// key ID is tried against each not-yet-live secret until one is accepted.
-// Results are keyed by fingerprint for both members of a live pair. A failed
-// guessed pair (e.g. a signature mismatch) says nothing about either member
-// individually — the two halves may simply not belong together — so members
-// of a failed pair are left Unknown, never Rejected. Only a success proves
-// both halves live. Temporary ASIA key IDs are skipped entirely: they need
-// a session token this probe does not have, so they stay Unknown too.
+// Each access key ID is only tried against secrets found in the same source
+// artifact, so a scan authorized for one target cannot authenticate to STS
+// with a stray credential pair from bundled or mixed inputs and include that
+// account's identity in the report. Results are keyed by fingerprint for both
+// members of a live pair. A failed guessed pair (e.g. a signature mismatch)
+// says nothing about either member individually — the two halves may simply
+// not belong together — so members of a failed pair are left Unknown, never
+// Rejected. Only a success proves both halves live. Temporary ASIA key IDs
+// are skipped entirely: they need a session token this probe does not have,
+// so they stay Unknown too.
+//
+// STS attempts are capped by Prober.AwsBudget independently of the general
+// probe budget, so a slow or unreachable STS endpoint cannot consume the
+// entire budget and withhold the report and exit result.
 //
 // This runs only when the caller runs it; the CLI calls it solely under
 // --probe --i-own-this.
@@ -71,6 +77,7 @@ func (p *Prober) awsCheck(ctx context.Context, secrets []detect.Secret) (map[str
 		return liveness, identities, nil
 	}
 	liveSecrets := map[string]bool{}
+	awsAttempts := 0
 	for _, id := range keyIDs {
 		// ASIA key IDs are temporary credentials: AWS requires their
 		// session token, which is neither stored nor signed here. Skip
@@ -85,7 +92,16 @@ func (p *Prober) awsCheck(ctx context.Context, secrets []detect.Secret) (map[str
 			if liveSecrets[secret.Fingerprint] {
 				continue
 			}
+			// Only pair credentials found in the same source artifact so a
+			// stray pair from bundled or mixed inputs is never sent to STS.
+			if id.Location.Artifact != secret.Location.Artifact {
+				continue
+			}
+			if p.AwsBudget > 0 && awsAttempts >= p.AwsBudget {
+				return liveness, identities, nil
+			}
 			status, identity, err := p.stsGetCallerIdentity(ctx, id.Value, secret.Value)
+			awsAttempts++
 			if errors.Is(err, errBudget) {
 				return liveness, identities, err
 			}

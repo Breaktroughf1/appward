@@ -56,14 +56,21 @@ type Prober struct {
 	Delay  time.Duration
 	UA     string
 	Log    func(string)
-	used   int
+	// AwsBudget caps the number of STS GetCallerIdentity attempts AWS may
+	// make, independently of the general probe budget, so a slow or
+	// unreachable STS endpoint cannot consume the entire budget and
+	// withhold the report and exit result. Zero means uncapped (bounded
+	// only by the general budget).
+	AwsBudget int
+	used      int
 }
 
 // New returns a Prober with conservative defaults.
 func New() *Prober {
 	return &Prober{Client: &http.Client{Timeout: 15 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
-		Budget: 400, Delay: 150 * time.Millisecond, UA: "appward-probe (owner-attested; read-only)"}
+		Budget: 400, Delay: 150 * time.Millisecond, UA: "appward-probe (owner-attested; read-only)",
+		AwsBudget: 40}
 }
 
 var errBudget = errors.New("probe request budget exhausted")

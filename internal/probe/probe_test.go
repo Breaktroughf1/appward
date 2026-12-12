@@ -2,6 +2,7 @@ package probe
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -304,5 +305,72 @@ func TestARNTypeAndAccount(t *testing.T) {
 		if got := arnType(c.arn); got != c.typ {
 			t.Errorf("arnType(%q) = %q, want %q", c.arn, got, c.typ)
 		}
+	}
+}
+
+// TestAWSBudgetCapsSTSAttempts verifies AwsBudget stops STS probing
+// independently of the general probe budget so a slow STS endpoint cannot
+// consume the entire budget and withhold the report.
+func TestAWSBudgetCapsSTSAttempts(t *testing.T) {
+	p, hits, _ := fakeSTS(t, http.StatusOK, callerIdentityXML)
+	p.Delay = 0
+	p.AwsBudget = 3
+	var ids, secrets []detect.Secret
+	for i := 0; i < 5; i++ {
+		id, secret := fakeAWSPair()
+		id.Fingerprint = fmt.Sprintf("id%d", i)
+		secret.Fingerprint = fmt.Sprintf("sec%d", i)
+		ids = append(ids, id)
+		secrets = append(secrets, secret)
+	}
+	all := append(append([]detect.Secret{}, ids...), secrets...)
+	live, identities, err := p.AWS(context.Background(), all)
+	if err != nil {
+		t.Fatalf("unexpected error at budget cap: %v", err)
+	}
+	if hits.Load() != 3 {
+		t.Errorf("STS hits = %d, want 3 (AwsBudget cap)", hits.Load())
+	}
+	liveCount := 0
+	for _, lv := range live {
+		if lv == Live {
+			liveCount++
+		}
+	}
+	if liveCount != 6 { // 3 pairs x 2 members
+		t.Errorf("live members = %d, want 6", liveCount)
+	}
+	if len(identities) != 6 {
+		t.Errorf("identities = %d, want 6", len(identities))
+	}
+}
+
+// TestAWSCrossArtifactNotPaired verifies AWS key pairs are only probed when
+// they share an artifact, so a stray credential from another input is never
+// sent to STS.
+func TestAWSCrossArtifactNotPaired(t *testing.T) {
+	p, hits, _ := fakeSTS(t, http.StatusOK, callerIdentityXML)
+	p.Delay = 0
+	idA, _ := fakeAWSPair()
+	idA.Fingerprint = "idA"
+	idA.Location.Artifact = "a.env"
+	_, secretB := fakeAWSPair()
+	secretB.Fingerprint = "secB"
+	secretB.Location.Artifact = "b.env" // stray credential from another input
+	idC, secretC := fakeAWSPair()
+	idC.Fingerprint, secretC.Fingerprint = "idC", "secC"
+	idC.Location.Artifact, secretC.Location.Artifact = "c.env", "c.env"
+	live, _, err := p.AWS(context.Background(), []detect.Secret{idA, secretB, idC, secretC})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hits.Load() != 1 {
+		t.Errorf("STS hits = %d, want 1 (cross-artifact pair never probed)", hits.Load())
+	}
+	if live["idA"] != Unknown || live["secB"] != Unknown {
+		t.Errorf("cross-artifact pair probed: %v", live)
+	}
+	if live["idC"] != Live || live["secC"] != Live {
+		t.Errorf("same-artifact pair not live: %v", live)
 	}
 }
