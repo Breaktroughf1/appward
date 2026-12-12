@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -58,6 +59,7 @@ type jsonReport struct {
 		ID     string `json:"id"`
 		Status string `json:"status"`
 	} `json:"blastRadius"`
+	ProbeErrors []string `json:"probeErrors,omitempty"`
 }
 
 func parse(t *testing.T, s string) jsonReport {
@@ -410,6 +412,48 @@ func TestAWSProbeDoesNotStarveTokenChecks(t *testing.T) {
 	}
 	if stsHits.Load() != 0 {
 		t.Errorf("STS hits = %d, want 0 (budget spent on token check first)", stsHits.Load())
+	}
+}
+
+type failingRoundTripper struct{ calls *atomic.Int32 }
+
+func (f failingRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	f.calls.Add(1)
+	return nil, errors.New("dial boom")
+}
+
+// TestAWSProbeStopsAfterTransportError verifies a transport failure from
+// STS stops the AWS phase after the first attempt, is recorded as a probe
+// error in the report, and leaves the AWS findings at static severity.
+func TestAWSProbeStopsAfterTransportError(t *testing.T) {
+	dir := t.TempDir()
+	content := "AWS_ACCESS_KEY_ID=" + "AKIA" + "DEMO" + "1234" + "ABCD" + "5678" + "\n" +
+		"AWS_SECRET_ACCESS_KEY=" + strings.Repeat("aB3dE5gH7jK9mN2pQ8sT", 2) + "\n" +
+		"AWS_ACCESS_KEY_ID=" + "AKIA" + "WXYZ" + "9876" + "DCBA" + "4321" + "\n" +
+		"AWS_SECRET_ACCESS_KEY=" + strings.Repeat("zY9xW7vU5tS3rQ1pO8nM", 2) + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "a.env"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	env := Env{ProbeClient: &http.Client{Transport: failingRoundTripper{&calls}}}
+	r := run(t, env, "scan", dir, "--probe", "--i-own-this", "--format", "json")
+	if r.code != ExitPolicy {
+		t.Fatalf("exit %d: %s %s", r.code, r.out, r.err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Errorf("STS attempts = %d, want 1 (stop after transport error)", got)
+	}
+	rep := parse(t, r.out)
+	if joined := strings.Join(rep.ProbeErrors, "; "); !strings.Contains(joined, "dial boom") {
+		t.Errorf("probeErrors = %q, want dial boom: %s", rep.ProbeErrors, r.out)
+	}
+	if !rep.has("AW008", "high") || !rep.has("AW004", "critical") {
+		t.Errorf("transport error changed AWS static severity: %s", r.out)
+	}
+	for _, f := range rep.Findings {
+		if f.Probed {
+			t.Errorf("unresolved AWS finding marked probed after transport error: %+v", f)
+		}
 	}
 }
 
