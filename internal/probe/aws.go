@@ -1,0 +1,315 @@
+package probe
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/xml"
+	"errors"
+	"io"
+	"net/http"
+	"net/url"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/Breaktroughf1/appward/internal/detect"
+)
+
+// AWS STS GetCallerIdentity is the only AWS call Appward makes. It needs no
+// IAM permission, so signing it proves the key pair is live without touching
+// any resource in the account. The global endpoint is signed for us-east-1.
+const (
+	stsEndpoint = "https://sts.amazonaws.com"
+	stsRegion   = "us-east-1"
+	stsService  = "sts"
+)
+
+// AWSIdentity is what a successful GetCallerIdentity call reports. Only the
+// account ID and the ARN type (user, root, assumed-role, ...) are kept; the
+// full ARN and the keys themselves are never reported.
+type AWSIdentity struct {
+	AccountID string
+	ARNType   string
+}
+
+// AWS checks AWS key pairs found together (AW008 access key ID plus the AW004
+// AWS secret access key) with a signed STS GetCallerIdentity request.
+//
+// A Secret carries no location, so pairing cannot use proximity: each access
+// key ID is tried against each not-yet-live secret until one is accepted.
+// Results are keyed by fingerprint for both members of a live or rejected
+// pair; fingerprints that were only ever rejected are Rejected, and a key
+// with no matching counterpart is left Unknown (no request is sent).
+//
+// This runs only when the caller runs it; the CLI calls it solely under
+// --probe --i-own-this.
+func (p *Prober) AWS(ctx context.Context, secrets []detect.Secret) (map[string]Liveness, map[string]AWSIdentity, error) {
+	return p.awsCheck(ctx, secrets)
+}
+
+func (p *Prober) awsCheck(ctx context.Context, secrets []detect.Secret) (map[string]Liveness, map[string]AWSIdentity, error) {
+	var keyIDs, secretKeys []detect.Secret
+	for _, s := range secrets {
+		if s.Provider != "aws" {
+			continue
+		}
+		switch s.RuleID {
+		case detect.RuleAWSKeyID:
+			keyIDs = append(keyIDs, s)
+		case detect.RuleCloudSecret:
+			secretKeys = append(secretKeys, s)
+		}
+	}
+	liveness := map[string]Liveness{}
+	identities := map[string]AWSIdentity{}
+	if len(keyIDs) == 0 || len(secretKeys) == 0 {
+		return liveness, identities, nil
+	}
+	rejected := map[string]bool{}
+	liveSecrets := map[string]bool{}
+	finalize := func() {
+		for fp := range rejected {
+			if liveness[fp] != Live {
+				liveness[fp] = Rejected
+			}
+		}
+	}
+	for _, id := range keyIDs {
+		if liveness[id.Fingerprint] == Live {
+			continue
+		}
+		for _, secret := range secretKeys {
+			if liveSecrets[secret.Fingerprint] {
+				continue
+			}
+			status, identity, err := p.stsGetCallerIdentity(ctx, id.Value, secret.Value)
+			if errors.Is(err, errBudget) {
+				finalize()
+				return liveness, identities, err
+			}
+			switch {
+			case err != nil:
+				// Transport failure: leave this pair Unknown.
+			case status == http.StatusOK:
+				liveness[id.Fingerprint] = Live
+				liveness[secret.Fingerprint] = Live
+				liveSecrets[secret.Fingerprint] = true
+				if identity.AccountID != "" || identity.ARNType != "" {
+					identities[id.Fingerprint] = identity
+					identities[secret.Fingerprint] = identity
+				}
+			case status == http.StatusUnauthorized || status == http.StatusForbidden:
+				rejected[id.Fingerprint] = true
+				rejected[secret.Fingerprint] = true
+			}
+			if liveness[id.Fingerprint] == Live {
+				break // this key ID is paired; do not try it against other secrets
+			}
+		}
+	}
+	finalize()
+	return liveness, identities, nil
+}
+
+// stsGetCallerIdentity sends one signed GET to the fixed STS host.
+func (p *Prober) stsGetCallerIdentity(ctx context.Context, accessKeyID, secretAccessKey string) (int, AWSIdentity, error) {
+	q := url.Values{"Action": {"GetCallerIdentity"}, "Version": {"2011-06-15"}}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, stsEndpoint+"/?"+q.Encode(), nil)
+	if err != nil {
+		return 0, AWSIdentity{}, err
+	}
+	req.Header.Set("User-Agent", p.UA)
+	signV4(req, accessKeyID, secretAccessKey, stsRegion, stsService, time.Now())
+	status, _, body, err := p.send(ctx, req)
+	if err != nil {
+		return 0, AWSIdentity{}, err
+	}
+	if status != http.StatusOK {
+		return status, AWSIdentity{}, nil
+	}
+	return status, parseCallerIdentity(body), nil
+}
+
+type stsResponse struct {
+	Result struct {
+		Account string `xml:"Account"`
+		ARN     string `xml:"Arn"`
+	} `xml:"GetCallerIdentityResult"`
+}
+
+func parseCallerIdentity(body []byte) AWSIdentity {
+	var resp stsResponse
+	if xml.Unmarshal(body, &resp) != nil {
+		return AWSIdentity{}
+	}
+	id := AWSIdentity{AccountID: strings.TrimSpace(resp.Result.Account)}
+	arn := strings.TrimSpace(resp.Result.ARN)
+	if id.AccountID == "" {
+		id.AccountID = arnAccount(arn)
+	}
+	id.ARNType = arnType(arn)
+	return id
+}
+
+// arnAccount returns the account field of an ARN, or "" if it does not parse.
+func arnAccount(arn string) string {
+	parts := strings.SplitN(arn, ":", 6)
+	if len(parts) != 6 || parts[0] != "arn" {
+		return ""
+	}
+	return parts[4]
+}
+
+// arnType returns the resource type of an ARN: "user" for
+// arn:aws:iam::123456789012:user/alice, "root" for ...:root, and
+// "assumed-role" for an STS assumed-role ARN.
+func arnType(arn string) string {
+	parts := strings.SplitN(arn, ":", 6)
+	if len(parts) != 6 || parts[0] != "arn" {
+		return ""
+	}
+	if typ, _, ok := strings.Cut(parts[5], "/"); ok {
+		return typ
+	}
+	return parts[5]
+}
+
+// --- AWS Signature Version 4 signing (standard library only) ---
+
+// signV4 signs req in place. Headers already present (other than
+// Authorization and User-Agent) are included in SignedHeaders, matching the
+// AWS test vectors where e.g. Content-Type is signed.
+func signV4(req *http.Request, accessKeyID, secretAccessKey, region, service string, now time.Time) {
+	now = now.UTC()
+	amzDate := now.Format("20060102T150405Z")
+	dateStamp := now.Format("20060102")
+	scope := dateStamp + "/" + region + "/" + service + "/aws4_request"
+	req.Header.Set("X-Amz-Date", amzDate)
+
+	payloadHash := sha256Hex(payloadBytes(req))
+	canonical, signedHeaders := canonicalRequest(req, payloadHash)
+	stringToSign := strings.Join([]string{
+		"AWS4-HMAC-SHA256", amzDate, scope, sha256Hex([]byte(canonical)),
+	}, "\n")
+	signature := hex.EncodeToString(hmacSHA256(signingKey(secretAccessKey, dateStamp, region, service), stringToSign))
+	req.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential="+accessKeyID+"/"+scope+
+		", SignedHeaders="+signedHeaders+", Signature="+signature)
+}
+
+func payloadBytes(req *http.Request) []byte {
+	if req.Body == nil || req.Body == http.NoBody {
+		return nil
+	}
+	if req.GetBody != nil {
+		if body, err := req.GetBody(); err == nil {
+			defer body.Close() //nolint:errcheck // read-only fake transport body
+			b, _ := io.ReadAll(body)
+			return b
+		}
+	}
+	b, _ := io.ReadAll(req.Body)
+	req.Body = io.NopCloser(strings.NewReader(string(b)))
+	return b
+}
+
+// canonicalRequest builds the SigV4 canonical request and the
+// semicolon-separated SignedHeaders value for req.
+func canonicalRequest(req *http.Request, payloadHash string) (string, string) {
+	host := req.Host
+	if host == "" {
+		host = req.URL.Host
+	}
+	values := map[string][]string{"host": {host}}
+	for name, vals := range req.Header {
+		lower := strings.ToLower(name)
+		if lower == "authorization" || lower == "user-agent" {
+			continue
+		}
+		for _, v := range vals {
+			// SigV4: trim, and collapse runs of whitespace to one space.
+			values[lower] = append(values[lower], strings.Join(strings.Fields(v), " "))
+		}
+	}
+	names := make([]string, 0, len(values))
+	for name := range values {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var canonHeaders strings.Builder
+	for _, name := range names {
+		canonHeaders.WriteString(name + ":" + strings.Join(values[name], ",") + "\n")
+	}
+	uri := req.URL.EscapedPath()
+	if uri == "" {
+		uri = "/"
+	}
+	canonical := strings.Join([]string{
+		req.Method,
+		uri,
+		canonicalQuery(req.URL),
+		canonHeaders.String(),
+		strings.Join(names, ";"),
+		payloadHash,
+	}, "\n")
+	return canonical, strings.Join(names, ";")
+}
+
+func canonicalQuery(u *url.URL) string {
+	type pair struct{ key, val string }
+	q := u.Query()
+	pairs := make([]pair, 0, len(q))
+	for k, vals := range q {
+		for _, v := range vals {
+			pairs = append(pairs, pair{uriEncode(k), uriEncode(v)})
+		}
+	}
+	// SigV4 sorts by the encoded key, then the encoded value.
+	sort.Slice(pairs, func(i, j int) bool {
+		if pairs[i].key != pairs[j].key {
+			return pairs[i].key < pairs[j].key
+		}
+		return pairs[i].val < pairs[j].val
+	})
+	encoded := make([]string, len(pairs))
+	for i, p := range pairs {
+		encoded[i] = p.key + "=" + p.val
+	}
+	return strings.Join(encoded, "&")
+}
+
+// uriEncode encodes per RFC 3986 as SigV4 requires: unreserved characters
+// (A-Z a-z 0-9 - _ . ~) pass through, everything else is %XX uppercase.
+func uriEncode(s string) string {
+	const hexDigits = "0123456789ABCDEF"
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case 'A' <= c && c <= 'Z', 'a' <= c && c <= 'z', '0' <= c && c <= '9',
+			c == '-', c == '_', c == '.', c == '~':
+			b.WriteByte(c)
+		default:
+			b.WriteByte('%')
+			b.WriteByte(hexDigits[c>>4])
+			b.WriteByte(hexDigits[c&0x0f])
+		}
+	}
+	return b.String()
+}
+
+func signingKey(secretAccessKey, dateStamp, region, service string) []byte {
+	kDate := hmacSHA256([]byte("AWS4"+secretAccessKey), dateStamp)
+	kRegion := hmacSHA256(kDate, region)
+	kService := hmacSHA256(kRegion, service)
+	return hmacSHA256(kService, "aws4_request")
+}
+
+func hmacSHA256(key []byte, data string) []byte {
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte(data))
+	return mac.Sum(nil)
+}
+
+func sha256Hex(b []byte) string { sum := sha256.Sum256(b); return hex.EncodeToString(sum[:]) }

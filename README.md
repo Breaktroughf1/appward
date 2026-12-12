@@ -134,13 +134,14 @@ Probes run only with `--probe --i-own-this`. By adding that flag you confirm tha
 | Firebase Storage | list with `maxResults=1` | whether objects exist |
 | Google API key | list Gemini models | whether the key is accepted |
 | LLM and GitHub tokens | free metadata endpoints | whether the key is live |
+| AWS key pair | SigV4-signed `GET sts.amazonaws.com/?Action=GetCallerIdentity&Version=2011-06-15` | whether the pair is live, plus the account ID and ARN type only (never the key or the full ARN) |
 
 Appward never writes, never downloads records, and only contacts hosts that match strict provider patterns. See [docs/responsible-use.md](docs/responsible-use.md).
 
 ## What it doesn't do (yet)
 
 - **Firestore rules are not probed.** Appward needs collection names to do that safely; this is planned.
-- **AWS keys are reported but not verified** with STS.
+- **AWS key IDs without their secret key are not verified.** The STS `GetCallerIdentity` probe needs both halves of the pair, so a lone access key ID (or a lone secret) stays unverified even with `--probe`.
 - **Some web chunks are missed.** Lazily loaded chunks are found by following bundler paths, but chunks that are never referenced from fetched code won't be scanned. Scan your build folder for full coverage.
 - **The RLS analysis is a static SQL reading.** Anything changed later in the dashboard is invisible to it; use `--probe` for the truth.
 

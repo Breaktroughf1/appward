@@ -213,11 +213,35 @@ func cmdScan(args []string, env Env) error {
 		if err != nil {
 			rep.ProbeErrors = append(rep.ProbeErrors, err.Error())
 		}
-		live, err := p.Secrets(ctx, inv.Secrets)
+		// AWS pairs are checked separately so the report can name the
+		// account and ARN type; Secrets is given only the bare tokens so
+		// no pair is probed twice. This whole block runs only with --probe.
+		awsLive, awsIdent, err := p.AWS(ctx, inv.Secrets)
 		if err != nil {
 			rep.ProbeErrors = append(rep.ProbeErrors, err.Error())
 		}
+		live, err := p.Secrets(ctx, withoutAWS(inv.Secrets))
+		if err != nil {
+			rep.ProbeErrors = append(rep.ProbeErrors, err.Error())
+		}
+		for fp, lv := range awsLive {
+			live[fp] = lv
+		}
 		for i := range all {
+			if id, ok := awsIdent[all[i].Fingerprint]; ok {
+				detail := "verified live: AWS STS accepted this key pair"
+				switch {
+				case id.AccountID != "" && id.ARNType != "":
+					detail += fmt.Sprintf(" for account %s (%s)", id.AccountID, id.ARNType)
+				case id.AccountID != "":
+					detail += " for account " + id.AccountID
+				case id.ARNType != "":
+					detail += " (" + id.ARNType + ")"
+				}
+				all[i].Probed = true
+				all[i].Detail = joinDetail(all[i].Detail, detail)
+				continue
+			}
 			switch live[all[i].Fingerprint] {
 			case probe.Live:
 				all[i].Probed = true
@@ -276,6 +300,18 @@ func cmdScan(args []string, env Env) error {
 		return policyError{fmt.Errorf("findings at or above %q", *failOn)}
 	}
 	return nil
+}
+
+// withoutAWS returns only the secrets checked as bare bearer tokens; AWS
+// credentials are checked as pairs by probe.Prober.AWS.
+func withoutAWS(in []detect.Secret) []detect.Secret {
+	out := make([]detect.Secret, 0, len(in))
+	for _, s := range in {
+		if s.Provider != "aws" {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func joinDetail(a, b string) string {

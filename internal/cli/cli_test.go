@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/Breaktroughf1/appward/internal/fixture"
@@ -224,6 +225,89 @@ func TestProbe(t *testing.T) {
 	md := run(t, env, "scan", dir, "--probe", "--i-own-this", "--format", "markdown").out
 	if !strings.Contains(md, "```mermaid") || !strings.Contains(md, "Exposed: verified") {
 		t.Errorf("markdown report missing blast radius:\n%s", md)
+	}
+}
+
+func TestAWSProbeOnlyWithProbeFlag(t *testing.T) {
+	dir := t.TempDir()
+	accessKey := "AKIA" + "DEMO" + "1234" + "ABCD" + "5678"
+	secretKey := strings.Repeat("aB3dE5gH7jK9mN2pQ8sT", 2) // 40 chars, high entropy
+	content := "AWS_ACCESS_KEY_ID=" + accessKey + "\nAWS_SECRET_ACCESS_KEY=" + secretKey + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "aws.env"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Without --probe there is no STS call and no account is reported.
+	static := run(t, Env{}, "scan", dir, "--format", "json", "--fail-on", "none")
+	if strings.Contains(static.out, "123456789012") {
+		t.Errorf("static scan reported an AWS account:\n%s", static.out)
+	}
+	staticRep := parse(t, static.out)
+	for _, rule := range []string{"AW008", "AW004"} {
+		found := false
+		for _, f := range staticRep.Findings {
+			if f.RuleID == rule {
+				found = true
+				if f.Probed {
+					t.Errorf("static %s marked probed", rule)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("static scan missing %s: %s", rule, static.out)
+		}
+	}
+
+	var stsHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		stsHits.Add(1)
+		if r.Method != http.MethodGet || r.Host != "sts.amazonaws.com" {
+			t.Errorf("unexpected STS request %s %s", r.Method, r.Host)
+		}
+		if r.URL.Query().Get("Action") != "GetCallerIdentity" {
+			t.Errorf("STS query = %q", r.URL.RawQuery)
+		}
+		if authz := r.Header.Get("Authorization"); !strings.Contains(authz, accessKey+"/") ||
+			!strings.Contains(authz, "/sts/aws4_request") {
+			t.Errorf("STS Authorization = %q", authz)
+		}
+		_, _ = w.Write([]byte(`<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">` +
+			`<GetCallerIdentityResult><Arn>arn:aws:iam::123456789012:user/demo-user</Arn>` +
+			`<Account>123456789012</Account></GetCallerIdentityResult></GetCallerIdentityResponse>`))
+	}))
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	env := Env{ProbeClient: &http.Client{Transport: rewrite{u}}}
+	r := run(t, env, "scan", dir, "--probe", "--i-own-this", "--format", "json")
+	if r.code != ExitPolicy {
+		t.Fatalf("exit %d: %s %s", r.code, r.out, r.err)
+	}
+	rep := parse(t, r.out)
+	seen := map[string]bool{}
+	for _, f := range rep.Findings {
+		if f.RuleID == "AW008" || f.RuleID == "AW004" {
+			seen[f.RuleID] = true
+			if !f.Probed {
+				t.Errorf("%s not marked probed: %+v", f.RuleID, f)
+			}
+			if !strings.Contains(f.Detail, "account 123456789012 (user)") {
+				t.Errorf("%s detail = %q, want account + ARN type only", f.RuleID, f.Detail)
+			}
+		}
+	}
+	for _, rule := range []string{"AW008", "AW004"} {
+		if !seen[rule] {
+			t.Errorf("probe scan missing %s: %s", rule, r.out)
+		}
+	}
+	if strings.Contains(r.out, secretKey) || strings.Contains(r.out, accessKey) {
+		t.Errorf("probe output leaks a full AWS key:\n%s", r.out)
+	}
+	if strings.Contains(r.out, "demo-user") {
+		t.Errorf("probe output leaks the full ARN principal:\n%s", r.out)
+	}
+	if got := stsHits.Load(); got != 1 {
+		t.Errorf("STS hits = %d, want 1 (no double probe)", got)
 	}
 }
 

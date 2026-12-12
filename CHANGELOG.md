@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Added
+- AWS access key pairs are verified with a SigV4-signed STS `GetCallerIdentity` probe (only under `--probe --i-own-this`); the report records only the account ID and ARN type, never the key.
+
 ### Changed
 - The npm package is published as `@breaktroughf1/appward` under the Breaktroughf1 npm organization (`npx @breaktroughf1/appward`). The command it installs is still `appward`; the PyPI, Homebrew, Go and container names are unchanged.
 

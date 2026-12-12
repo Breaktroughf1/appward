@@ -1,0 +1,252 @@
+package probe
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Breaktroughf1/appward/internal/detect"
+)
+
+// AWS's published SigV4 example (IAM ListUsers) from the AWS documentation,
+// "Signature Version 4 signing process" worked example. Credentials are
+// assembled from fragments; they are AWS's published example values.
+func TestSignV4PublishedVector(t *testing.T) {
+	accessKey := "AKID" + "EXAMPLE"
+	secretKey := "wJalrXUtnFEMI/" + "K7MDENG+bPxRfiCY" + "EXAMPLEKEY"
+	when := time.Date(2015, 8, 30, 12, 36, 0, 0, time.UTC)
+
+	newReq := func() *http.Request {
+		req, err := http.NewRequest(http.MethodGet,
+			"https://iam.amazonaws.com/?Action=ListUsers&Version=2010-05-08", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
+		return req
+	}
+
+	// The published canonical request for this example.
+	req := newReq()
+	req.Header.Set("X-Amz-Date", "20150830T123600Z")
+	canonical, signedHeaders := canonicalRequest(req, sha256Hex(nil))
+	wantCanonical := "GET\n/\nAction=ListUsers&Version=2010-05-08\n" +
+		"content-type:application/x-www-form-urlencoded; charset=utf-8\n" +
+		"host:iam.amazonaws.com\nx-amz-date:20150830T123600Z\n\n" +
+		"content-type;host;x-amz-date\n" +
+		"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	if canonical != wantCanonical {
+		t.Errorf("canonical request:\n got %q\nwant %q", canonical, wantCanonical)
+	}
+	if signedHeaders != "content-type;host;x-amz-date" {
+		t.Errorf("signed headers: got %q", signedHeaders)
+	}
+
+	// The published Authorization header for this example.
+	req = newReq()
+	signV4(req, accessKey, secretKey, "us-east-1", "iam", when)
+	wantAuthz := "AWS4-HMAC-SHA256 Credential=AKID" + "EXAMPLE/20150830/us-east-1/iam/aws4_request, " +
+		"SignedHeaders=content-type;host;x-amz-date, " +
+		"Signature=5d672d79c15b13162d9279b0855cfba6789a8edb4c82c400e06b5924a6f2b5d7"
+	if got := req.Header.Get("Authorization"); got != wantAuthz {
+		t.Errorf("Authorization:\n got %q\nwant %q", got, wantAuthz)
+	}
+	if got := req.Header.Get("X-Amz-Date"); got != "20150830T123600Z" {
+		t.Errorf("X-Amz-Date: got %q", got)
+	}
+}
+
+func TestSignV4STSRequestShape(t *testing.T) {
+	// Query parameters supplied out of order must still canonicalise sorted.
+	req, err := http.NewRequest(http.MethodGet,
+		stsEndpoint+"/?Version=2011-06-15&Action=GetCallerIdentity", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, secret := fakeAWSPair()
+	signV4(req, id.Value, secret.Value, stsRegion, stsService,
+		time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC))
+	authz := req.Header.Get("Authorization")
+	for _, want := range []string{
+		"Credential=" + id.Value + "/20260102/us-east-1/sts/aws4_request",
+		"SignedHeaders=host;x-amz-date",
+		"Signature=",
+	} {
+		if !strings.Contains(authz, want) {
+			t.Errorf("Authorization %q missing %q", authz, want)
+		}
+	}
+	canonical, _ := canonicalRequest(req, sha256Hex(nil))
+	if !strings.Contains(canonical, "Action=GetCallerIdentity&Version=2011-06-15") {
+		t.Errorf("canonical query not sorted: %q", canonical)
+	}
+}
+
+// fakeAWSPair builds a fake AWS pair at runtime from fragments.
+func fakeAWSPair() (detect.Secret, detect.Secret) {
+	id := "AKIA" + "DEMO" + "1234" + "ABCD" + "5678" // 20 chars, AWS shape
+	secret := strings.Repeat("aB3dE5gH7jK9mN2pQ8sT", 2)
+	return detect.Secret{RuleID: detect.RuleAWSKeyID, Provider: "aws", Value: id, Fingerprint: "idfp"},
+		detect.Secret{RuleID: detect.RuleCloudSecret, Provider: "aws", Value: secret, Fingerprint: "secretfp"}
+}
+
+type rewriteTransport struct{ target *url.URL }
+
+func (rw rewriteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	r2 := r.Clone(r.Context())
+	r2.Host = r.URL.Host
+	r2.URL.Scheme, r2.URL.Host = rw.target.Scheme, rw.target.Host
+	return http.DefaultTransport.RoundTrip(r2)
+}
+
+// fakeSTS serves GetCallerIdentity responses and records what it was sent.
+func fakeSTS(t *testing.T, status int, body string) (*Prober, *atomic.Int32, *atomic.Value) {
+	t.Helper()
+	var hits atomic.Int32
+	var lastMethod atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		lastMethod.Store(r.Method)
+		if r.Method != http.MethodGet {
+			t.Errorf("STS probe used %s, want GET", r.Method)
+		}
+		if r.Host != "sts.amazonaws.com" {
+			t.Errorf("STS probe host = %q", r.Host)
+		}
+		if r.URL.Query().Get("Action") != "GetCallerIdentity" || r.URL.Query().Get("Version") != "2011-06-15" {
+			t.Errorf("STS probe query = %q", r.URL.RawQuery)
+		}
+		if authz := r.Header.Get("Authorization"); !strings.Contains(authz, "/sts/aws4_request") ||
+			!strings.Contains(authz, "SignedHeaders=host;x-amz-date") {
+			t.Errorf("STS Authorization = %q", authz)
+		}
+		if r.Header.Get("X-Amz-Date") == "" {
+			t.Error("STS probe missing X-Amz-Date")
+		}
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(srv.Close)
+	u, _ := url.Parse(srv.URL)
+	p := New()
+	p.Delay = 0
+	p.Client = &http.Client{Transport: rewriteTransport{u}}
+	return p, &hits, &lastMethod
+}
+
+const callerIdentityXML = `<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">` +
+	`<GetCallerIdentityResult><Arn>arn:aws:iam::123456789012:user/demo-user</Arn>` +
+	`<UserId>AIDADEMOPRINCIPAL</UserId><Account>123456789012</Account></GetCallerIdentityResult>` +
+	`<ResponseMetadata><RequestId>demo-request</RequestId></ResponseMetadata></GetCallerIdentityResponse>`
+
+func TestAWSLivePair(t *testing.T) {
+	p, hits, _ := fakeSTS(t, http.StatusOK, callerIdentityXML)
+	id, secret := fakeAWSPair()
+	live, identities, err := p.AWS(context.Background(), []detect.Secret{id, secret})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fp := range []string{"idfp", "secretfp"} {
+		if live[fp] != Live {
+			t.Errorf("%s liveness = %v, want Live", fp, live[fp])
+		}
+		want := AWSIdentity{AccountID: "123456789012", ARNType: "user"}
+		if identities[fp] != want {
+			t.Errorf("%s identity = %+v, want %+v", fp, identities[fp], want)
+		}
+	}
+	if hits.Load() != 1 {
+		t.Errorf("STS hits = %d, want 1", hits.Load())
+	}
+	// Only the account ID and ARN type are reported: the identity must not
+	// carry the full ARN, principal name or either key.
+	ident := identities["idfp"]
+	if strings.Contains(ident.AccountID+ident.ARNType, "demo-user") ||
+		strings.Contains(ident.AccountID+ident.ARNType, id.Value) ||
+		strings.Contains(ident.AccountID+ident.ARNType, secret.Value) {
+		t.Errorf("identity leaks more than account/type: %+v", ident)
+	}
+}
+
+func TestAWSRejectedPair(t *testing.T) {
+	body := `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">` +
+		`<Error><Type>Sender</Type><Code>SignatureDoesNotMatch</Code>` +
+		`<Message>signature mismatch</Message></Error>` +
+		`<RequestId>demo-request</RequestId></ErrorResponse>`
+	p, hits, _ := fakeSTS(t, http.StatusForbidden, body)
+	id, secret := fakeAWSPair()
+	live, identities, err := p.AWS(context.Background(), []detect.Secret{id, secret})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fp := range []string{"idfp", "secretfp"} {
+		if live[fp] != Rejected {
+			t.Errorf("%s liveness = %v, want Rejected", fp, live[fp])
+		}
+		if _, ok := identities[fp]; ok {
+			t.Errorf("%s identity present for rejected pair: %+v", fp, identities[fp])
+		}
+	}
+	if hits.Load() != 1 {
+		t.Errorf("STS hits = %d, want 1", hits.Load())
+	}
+}
+
+func TestAWSIncompletePairSendsNothing(t *testing.T) {
+	p, hits, _ := fakeSTS(t, http.StatusOK, callerIdentityXML)
+	id, secret := fakeAWSPair()
+	for name, secrets := range map[string][]detect.Secret{
+		"key id only":  {id},
+		"secret only":  {secret},
+		"no aws input": {{RuleID: detect.RuleLLMKey, Provider: "openai", Value: "x", Fingerprint: "other"}},
+	} {
+		live, identities, err := p.AWS(context.Background(), secrets)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(live) != 0 || len(identities) != 0 {
+			t.Errorf("%s: got liveness %v identities %v, want empty", name, live, identities)
+		}
+	}
+	if hits.Load() != 0 {
+		t.Errorf("STS hits = %d, want 0 for incomplete pairs", hits.Load())
+	}
+}
+
+func TestAWSViaSecrets(t *testing.T) {
+	p, hits, _ := fakeSTS(t, http.StatusOK, callerIdentityXML)
+	id, secret := fakeAWSPair()
+	live, err := p.Secrets(context.Background(), []detect.Secret{id, secret})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if live["idfp"] != Live || live["secretfp"] != Live {
+		t.Errorf("Secrets merged AWS liveness = %v", live)
+	}
+	if hits.Load() != 1 {
+		t.Errorf("STS hits = %d, want 1", hits.Load())
+	}
+}
+
+func TestARNTypeAndAccount(t *testing.T) {
+	cases := []struct{ arn, account, typ string }{
+		{"arn:aws:iam::123456789012:user/alice", "123456789012", "user"},
+		{"arn:aws:iam::123456789012:root", "123456789012", "root"},
+		{"arn:aws:sts::123456789012:assumed-role/Admin/session", "123456789012", "assumed-role"},
+		{"arn:aws:sts::123456789012:federated-user/Bob", "123456789012", "federated-user"},
+		{"not-an-arn", "", ""},
+	}
+	for _, c := range cases {
+		if got := arnAccount(c.arn); got != c.account {
+			t.Errorf("arnAccount(%q) = %q, want %q", c.arn, got, c.account)
+		}
+		if got := arnType(c.arn); got != c.typ {
+			t.Errorf("arnType(%q) = %q, want %q", c.arn, got, c.typ)
+		}
+	}
+}

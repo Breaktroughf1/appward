@@ -9,6 +9,8 @@
 //   - Firebase Storage: list with maxResults=1, reporting only whether objects exist
 //   - Google API keys: list Gemini models (free, returns no user data)
 //   - LLM and source-control tokens: list models / rate limit (free)
+//   - AWS key pairs: a SigV4-signed GET to STS GetCallerIdentity on the fixed
+//     sts.amazonaws.com host, reporting only the account ID and ARN type
 //
 // Response bodies are discarded after counting. Nothing is ever written.
 // Probes only go to hosts matching strict provider patterns.
@@ -67,6 +69,20 @@ func New() *Prober {
 var errBudget = errors.New("probe request budget exhausted")
 
 func (p *Prober) do(ctx context.Context, method, rawURL string, hdr map[string]string) (int, http.Header, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, nil)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	req.Header.Set("User-Agent", p.UA)
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
+	return p.send(ctx, req)
+}
+
+// send runs one budgeted probe request. The caller sets the User-Agent and
+// any other headers (for AWS, the SigV4 Authorization header) on req first.
+func (p *Prober) send(ctx context.Context, req *http.Request) (int, http.Header, []byte, error) {
 	if p.used >= p.Budget {
 		return 0, nil, nil, errBudget
 	}
@@ -78,14 +94,6 @@ func (p *Prober) do(ctx context.Context, method, rawURL string, hdr map[string]s
 		}
 	}
 	p.used++
-	req, err := http.NewRequestWithContext(ctx, method, rawURL, nil)
-	if err != nil {
-		return 0, nil, nil, err
-	}
-	req.Header.Set("User-Agent", p.UA)
-	for k, v := range hdr {
-		req.Header.Set(k, v)
-	}
 	resp, err := p.Client.Do(req)
 	if err != nil {
 		return 0, nil, nil, err
@@ -321,10 +329,17 @@ var liveChecks = map[string]liveCheck{
 func bearer(v string) map[string]string { return map[string]string{"Authorization": "Bearer " + v} }
 
 // Secrets checks whether tokens are accepted by their provider using
-// free metadata endpoints. Results are keyed by fingerprint.
+// free metadata endpoints. Results are keyed by fingerprint. AWS key pairs
+// are checked the same way via a signed STS GetCallerIdentity request (see
+// AWS); callers that also need the account ID and ARN type should call AWS
+// directly and pass Secrets only the non-AWS secrets, so no pair is probed
+// twice.
 func (p *Prober) Secrets(ctx context.Context, secrets []detect.Secret) (map[string]Liveness, error) {
 	out := map[string]Liveness{}
 	for _, s := range secrets {
+		if s.Provider == "aws" {
+			continue // handled below as a key pair, not a bare token
+		}
 		c, ok := liveChecks[s.Provider]
 		if !ok {
 			continue
@@ -341,7 +356,11 @@ func (p *Prober) Secrets(ctx context.Context, secrets []detect.Secret) (map[stri
 			out[s.Fingerprint] = Rejected
 		}
 	}
-	return out, nil
+	awsLive, _, err := p.awsCheck(ctx, secrets)
+	for fp, lv := range awsLive {
+		out[fp] = lv
+	}
+	return out, err
 }
 
 // Used reports how many requests were sent.
