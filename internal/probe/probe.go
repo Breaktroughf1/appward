@@ -106,11 +106,13 @@ func (p *Prober) send(ctx context.Context, req *http.Request) (int, http.Header,
 		return 0, nil, nil, err
 	}
 	defer resp.Body.Close()
-	// Propagate body-read failures instead of dropping them: a response
-	// truncated before its declared Content-Length (io.ErrUnexpectedEOF)
-	// must not be treated as a complete body. For STS that means the
-	// caller leaves the pair Unknown and stops the AWS phase rather than
-	// marking it Live on an unreadable identity response.
+	// A body truncated before its declared Content-Length
+	// (io.ErrUnexpectedEOF) must not be treated as a complete body, but the
+	// status line is already decisive for callers that only read it: a 200
+	// from the Gemini or Realtime Database checks proves readability even if
+	// the count is unavailable. So the status is returned with the partial
+	// body and the error, and only the STS caller, which must parse the
+	// identity from the body, treats it as a failure (Unknown, stop AWS).
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
 	if err != nil {
 		return resp.StatusCode, resp.Header, body, err
@@ -251,8 +253,14 @@ func (p *Prober) Firebase(ctx context.Context, fb detect.FirebaseApp) ([]finding
 		if errors.Is(err, errBudget) {
 			return out, err
 		}
-		if err != nil || status != http.StatusOK {
+		// A 200 proves the database is readable even if the body was cut
+		// short, so keep that result, record the read error, and fall back
+		// to the uncounted detail below.
+		if status != http.StatusOK {
 			continue
+		}
+		if err != nil {
+			p.logf("firebase rtdb %s: %v", db, err)
 		}
 		f := finding.New(RuleRTDB, "firebase", "Realtime Database readable: "+strings.TrimPrefix(db, "https://"), "")
 		trimmed := strings.TrimSpace(string(body))
@@ -279,8 +287,11 @@ func (p *Prober) Firebase(ctx context.Context, fb detect.FirebaseApp) ([]finding
 		if errors.Is(err, errBudget) {
 			return out, err
 		}
-		if err != nil || status != http.StatusOK {
+		if status != http.StatusOK {
 			continue
+		}
+		if err != nil {
+			p.logf("firebase storage %s: %v", b, err)
 		}
 		var list struct {
 			Items    []any `json:"items"`
@@ -302,8 +313,13 @@ func (p *Prober) Firebase(ctx context.Context, fb detect.FirebaseApp) ([]finding
 		if errors.Is(err, errBudget) {
 			return out, err
 		}
-		if err != nil || status != http.StatusOK {
+		// The Gemini check ignores the body: a 200 means the key was
+		// accepted, so a body-read error must not discard that result.
+		if status != http.StatusOK {
 			continue
+		}
+		if err != nil {
+			p.logf("gemini key %s: %v", finding.Redact(k), err)
 		}
 		f := finding.New(RuleGemini, "google", "API key can call Gemini: "+finding.Redact(k), "the Generative Language API accepts this key")
 		f.Redacted, f.Asset, f.Probed = finding.Redact(k), "firebase", true

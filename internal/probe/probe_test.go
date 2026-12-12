@@ -561,6 +561,75 @@ func (f failingTransport) RoundTrip(*http.Request) (*http.Response, error) {
 	return nil, errors.New("dial boom")
 }
 
+// interruptBody serves a 200 whose declared Content-Length is larger than
+// the body it sends, then closes the connection: the client reads the status
+// fine but hits io.ErrUnexpectedEOF while reading the body.
+func interruptBody(t *testing.T, body string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Error("test server connection cannot be hijacked")
+			return
+		}
+		conn, buf, err := hj.Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		fmt.Fprintf(buf, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
+			len(body)+64, body)
+		_ = buf.Flush()
+		_ = conn.Close()
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// TestFirebaseInterruptedBodyKeepsReadableResult verifies a 200 with an
+// unreadable body still reports the Realtime Database and the Gemini key as
+// readable (the status is decisive), records the read error as a probe
+// error, and falls back to the uncounted detail when the count is lost.
+func TestFirebaseInterruptedBodyKeepsReadableResult(t *testing.T) {
+	srv := interruptBody(t, `{"users":true,"cha`)
+	u, _ := url.Parse(srv.URL)
+	p := New()
+	p.Delay = 0
+	p.Client = &http.Client{Transport: rewriteTransport{u}}
+	var logs []string
+	p.Log = func(s string) { logs = append(logs, s) }
+
+	fs, err := p.Firebase(context.Background(), detect.FirebaseApp{
+		RTDB:    []string{"https://demo-app-default-rtdb.firebaseio.com"},
+		APIKeys: []string{"AIzaSyDemoKeyInterruptedBody"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotRTDB, gotGemini := false, false
+	for _, f := range fs {
+		switch f.RuleID {
+		case RuleRTDB:
+			gotRTDB = true
+			if f.Detail != "readable without authentication" {
+				t.Errorf("RTDB detail = %q, want uncounted fallback", f.Detail)
+			}
+		case RuleGemini:
+			gotGemini = true
+		}
+	}
+	if !gotRTDB {
+		t.Errorf("interrupted RTDB body dropped the readable result: %+v", fs)
+	}
+	if !gotGemini {
+		t.Errorf("interrupted Gemini body dropped the accepted key: %+v", fs)
+	}
+	joined := strings.Join(logs, "; ")
+	if !strings.Contains(joined, "firebase rtdb") || !strings.Contains(joined, "gemini key") {
+		t.Errorf("probe logs = %q, want read errors recorded for rtdb and gemini", logs)
+	}
+}
+
 // TestAWSStopsAfterTransportError verifies a transport failure from STS
 // stops the AWS phase after the first attempt and surfaces as an error,
 // instead of retrying every remaining pair.
