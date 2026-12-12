@@ -335,18 +335,15 @@ var liveChecks = map[string]liveCheck{
 
 func bearer(v string) map[string]string { return map[string]string{"Authorization": "Bearer " + v} }
 
-// Secrets checks whether tokens are accepted by their provider using
+// Secrets checks whether bare tokens are accepted by their provider using
 // free metadata endpoints. Results are keyed by fingerprint. AWS key pairs
-// are checked the same way via a signed STS GetCallerIdentity request (see
-// AWS); callers that also need the account ID and ARN type should call AWS
-// directly and pass Secrets only the non-AWS secrets, so no pair is probed
-// twice.
+// are not bare tokens: they are checked only via AWS (a signed STS
+// GetCallerIdentity request), so there is exactly one code path for them
+// and no pair is probed twice. AWS secrets simply have no entry in
+// liveChecks and are ignored here.
 func (p *Prober) Secrets(ctx context.Context, secrets []detect.Secret) (map[string]Liveness, error) {
 	out := map[string]Liveness{}
 	for _, s := range secrets {
-		if s.Provider == "aws" {
-			continue // handled below as a key pair, not a bare token
-		}
 		c, ok := liveChecks[s.Provider]
 		if !ok {
 			continue
@@ -363,11 +360,7 @@ func (p *Prober) Secrets(ctx context.Context, secrets []detect.Secret) (map[stri
 			out[s.Fingerprint] = Rejected
 		}
 	}
-	awsLive, _, err := p.awsCheck(ctx, secrets)
-	for fp, lv := range awsLive {
-		out[fp] = lv
-	}
-	return out, err
+	return out, nil
 }
 
 // Used reports how many requests were sent.

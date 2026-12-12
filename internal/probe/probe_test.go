@@ -2,6 +2,7 @@ package probe
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Breaktroughf1/appward/internal/detect"
+	"github.com/Breaktroughf1/appward/internal/finding"
 )
 
 // AWS's published SigV4 example (IAM ListUsers) from the AWS documentation,
@@ -222,7 +224,7 @@ func TestAWSLiveAfterFailedPair(t *testing.T) {
 	// First guessed secret fails; the correct pairing must still go Live,
 	// and the wrong secret stays Unknown.
 	var hits atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		if hits.Add(1) == 1 {
 			w.WriteHeader(http.StatusForbidden)
 			return
@@ -275,15 +277,30 @@ func TestAWSIncompletePairSendsNothing(t *testing.T) {
 	}
 }
 
-func TestAWSViaSecrets(t *testing.T) {
+// TestSecretsDoesNotProbeAWS verifies Secrets handles bare tokens only:
+// AWS pairs go through AWS(), the single AWS code path.
+func TestSecretsDoesNotProbeAWS(t *testing.T) {
 	p, hits, _ := fakeSTS(t, http.StatusOK, callerIdentityXML)
 	id, secret := fakeAWSPair()
 	live, err := p.Secrets(context.Background(), []detect.Secret{id, secret})
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(live) != 0 {
+		t.Errorf("Secrets probed AWS pair: %v, want empty", live)
+	}
+	if hits.Load() != 0 {
+		t.Errorf("STS hits = %d, want 0 from Secrets", hits.Load())
+	}
+	live, identities, err := p.AWS(context.Background(), []detect.Secret{id, secret})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if live["idfp"] != Live || live["secretfp"] != Live {
-		t.Errorf("Secrets merged AWS liveness = %v", live)
+		t.Errorf("AWS liveness = %v", live)
+	}
+	if len(identities) != 2 {
+		t.Errorf("AWS identities = %d, want 2", len(identities))
 	}
 	if hits.Load() != 1 {
 		t.Errorf("STS hits = %d, want 1", hits.Load())
@@ -372,5 +389,94 @@ func TestAWSCrossArtifactNotPaired(t *testing.T) {
 	}
 	if live["idC"] != Live || live["secC"] != Live {
 		t.Errorf("same-artifact pair not live: %v", live)
+	}
+}
+
+// TestAWSMultiArtifactPairing verifies a pair that only co-occurs in a
+// later artifact is still probed: the key ID was first seen alone in a.env
+// and again (with its secret) in b.env.
+func TestAWSMultiArtifactPairing(t *testing.T) {
+	p, hits, _ := fakeSTS(t, http.StatusOK, callerIdentityXML)
+	p.Delay = 0
+	id, _ := fakeAWSPair()
+	id.Location = finding.Location{Artifact: "a.env"}
+	id.Locations = []finding.Location{{Artifact: "a.env"}, {Artifact: "b.env"}}
+	id.Artifacts = []string{"a.env", "b.env"}
+	_, secret := fakeAWSPair()
+	secret.Location = finding.Location{Artifact: "b.env"}
+	secret.Locations = []finding.Location{{Artifact: "b.env"}}
+	secret.Artifacts = []string{"b.env"}
+	live, _, err := p.AWS(context.Background(), []detect.Secret{id, secret})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hits.Load() != 1 {
+		t.Errorf("STS hits = %d, want 1 (pair sharing only b.env)", hits.Load())
+	}
+	if live["idfp"] != Live || live["secretfp"] != Live {
+		t.Errorf("multi-artifact pair not live: %v", live)
+	}
+}
+
+// TestAWSUnrelatedArtifactsNoRequests verifies candidates in unrelated
+// artifacts are excluded by grouping, without any pairing attempts.
+func TestAWSUnrelatedArtifactsNoRequests(t *testing.T) {
+	p, hits, _ := fakeSTS(t, http.StatusOK, callerIdentityXML)
+	p.Delay = 0
+	var secrets []detect.Secret
+	for i := 0; i < 2000; i++ {
+		id, secret := fakeAWSPair()
+		id.Fingerprint = fmt.Sprintf("id%d", i)
+		id.Location.Artifact = "a.env"
+		secret.Fingerprint = fmt.Sprintf("sec%d", i)
+		secret.Location.Artifact = "b.env"
+		secrets = append(secrets, id, secret)
+	}
+	live, _, err := p.AWS(context.Background(), secrets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hits.Load() != 0 {
+		t.Errorf("STS hits = %d, want 0 for unrelated artifacts", hits.Load())
+	}
+	if len(live) != 0 {
+		t.Errorf("unrelated artifacts probed: %v", live)
+	}
+}
+
+type failingTransport struct{ calls *atomic.Int32 }
+
+func (f failingTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	f.calls.Add(1)
+	return nil, errors.New("dial boom")
+}
+
+// TestAWSStopsAfterTransportError verifies a transport failure from STS
+// stops the AWS phase after the first attempt and surfaces as an error,
+// instead of retrying every remaining pair.
+func TestAWSStopsAfterTransportError(t *testing.T) {
+	var calls atomic.Int32
+	p := New()
+	p.Delay = 0
+	p.Client = &http.Client{Transport: failingTransport{&calls}}
+	var secrets []detect.Secret
+	for i := 0; i < 3; i++ {
+		id, secret := fakeAWSPair()
+		id.Fingerprint = fmt.Sprintf("id%d", i)
+		secret.Fingerprint = fmt.Sprintf("sec%d", i)
+		secrets = append(secrets, id, secret)
+	}
+	live, _, err := p.AWS(context.Background(), secrets)
+	if err == nil {
+		t.Fatal("want transport error returned, got nil")
+	}
+	if !strings.Contains(err.Error(), "dial boom") {
+		t.Errorf("error = %v, want dial boom", err)
+	}
+	if calls.Load() != 1 {
+		t.Errorf("STS attempts = %d, want 1 (stop after transport error)", calls.Load())
+	}
+	if len(live) != 0 {
+		t.Errorf("transport-error pair marked: %v, want empty (Unknown)", live)
 	}
 }

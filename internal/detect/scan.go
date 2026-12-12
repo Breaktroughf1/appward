@@ -17,9 +17,16 @@ type Secret struct {
 	Provider    string
 	Value       string
 	Fingerprint string
-	// Location is where the secret was first detected; AWS pairing is scoped
-	// to credentials sharing an artifact.
+	// Location is where the secret was first detected.
 	Location finding.Location
+	// Locations records where the secret was detected (capped like finding
+	// locations). AWS pairing uses every artifact in Artifacts, so a pair
+	// that only co-occurs in a later artifact is still eligible.
+	Locations []finding.Location
+	// Artifacts is the deduplicated set of artifacts the secret appears in,
+	// in first-seen order. Unlike Locations it is not capped, so pairing
+	// does not depend on scan order or on how often a value repeats.
+	Artifacts []string
 }
 
 // SupabaseProject is a Supabase backend referenced by the app.
@@ -173,8 +180,18 @@ func (s *Scanner) record(id, provider, title, v string, sev finding.Severity, lo
 		nf.Fingerprint = finding.Fingerprint(id, v)
 		s.hits[key] = &nf
 		s.order = append(s.order, key)
-		s.secrets[key] = Secret{RuleID: id, Provider: provider, Value: v, Fingerprint: nf.Fingerprint, Location: loc}
+		s.secrets[key] = Secret{RuleID: id, Provider: provider, Value: v, Fingerprint: nf.Fingerprint,
+			Location: loc, Locations: []finding.Location{loc}, Artifacts: []string{loc.Artifact}}
 		f = &nf
+	} else {
+		sec := s.secrets[key]
+		if len(sec.Locations) < MaxLocations {
+			sec.Locations = append(sec.Locations, loc)
+		}
+		if loc.Artifact != "" {
+			sec.Artifacts = appendUnique(sec.Artifacts, loc.Artifact)
+		}
+		s.secrets[key] = sec
 	}
 	if len(f.Locations) < MaxLocations {
 		f.Locations = append(f.Locations, loc)

@@ -55,6 +55,36 @@ func TestLineNumbersAndDedup(t *testing.T) {
 	}
 }
 
+// TestSecretArtifactsPreserveAll verifies a credential seen in several
+// artifacts records every artifact (not just the first), so AWS pairing
+// can use the later co-occurrence.
+func TestSecretArtifactsPreserveAll(t *testing.T) {
+	keyID := "AKIA" + "DEMO" + "1234" + "ABCD" + "5678"
+	secret := strings.Repeat("aB3dE5gH7jK9mN2pQ8sT", 2)
+	s := NewScanner()
+	s.Add(Prepare(source.Artifact{Name: "a.env", Data: []byte("AWS_ACCESS_KEY_ID=" + keyID + "\n")}))
+	s.Add(Prepare(source.Artifact{Name: "b.env", Data: []byte("AWS_ACCESS_KEY_ID=" + keyID + "\nAWS_SECRET_ACCESS_KEY=" + secret + "\n")}))
+	inv := s.Finish()
+	var found *Secret
+	for i := range inv.Secrets {
+		if inv.Secrets[i].RuleID == RuleAWSKeyID {
+			found = &inv.Secrets[i]
+		}
+	}
+	if found == nil {
+		t.Fatalf("AWS key ID secret not recorded: %s", ids(inv))
+	}
+	if found.Location.Artifact != "a.env" {
+		t.Errorf("first location = %q, want a.env", found.Location.Artifact)
+	}
+	if got := strings.Join(found.Artifacts, ","); got != "a.env,b.env" {
+		t.Errorf("artifacts = %q, want a.env,b.env", got)
+	}
+	if len(found.Locations) != 2 || found.Locations[1].Artifact != "b.env" {
+		t.Errorf("locations = %+v, want a.env then b.env", found.Locations)
+	}
+}
+
 func TestUTF16Offsets(t *testing.T) {
 	key := "AI" + "za" + strings.Repeat("Qx7_kP2-mZ", 3) + "AbCdE"
 	var b []byte

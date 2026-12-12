@@ -37,10 +37,13 @@ type AWSIdentity struct {
 // AWS checks AWS key pairs found together (AW008 access key ID plus the AW004
 // AWS secret access key) with a signed STS GetCallerIdentity request.
 //
-// Each access key ID is only tried against secrets found in the same source
-// artifact, so a scan authorized for one target cannot authenticate to STS
-// with a stray credential pair from bundled or mixed inputs and include that
-// account's identity in the report. Results are keyed by fingerprint for both
+// Each access key ID is only tried against secrets found in a shared source
+// artifact (using every artifact either credential appears in), so a scan
+// authorized for one target cannot authenticate to STS with a stray
+// credential pair from bundled or mixed inputs and include that
+// account's identity in the report. Candidates are grouped by artifact
+// before pairing, so unrelated artifacts never trigger a Cartesian-product
+// scan. Results are keyed by fingerprint for both
 // members of a live pair. A failed guessed pair (e.g. a signature mismatch)
 // says nothing about either member individually — the two halves may simply
 // not belong together — so members of a failed pair are left Unknown, never
@@ -50,7 +53,10 @@ type AWSIdentity struct {
 //
 // STS attempts are capped by Prober.AwsBudget independently of the general
 // probe budget, so a slow or unreachable STS endpoint cannot consume the
-// entire budget and withhold the report and exit result.
+// entire budget and withhold the report and exit result. A transport error
+// from STS stops the AWS phase immediately (the error is returned for the
+// probe report): a network failure says nothing about the credentials, so
+// retrying every remaining pair would only stall the report.
 //
 // This runs only when the caller runs it; the CLI calls it solely under
 // --probe --i-own-this.
@@ -59,77 +65,138 @@ func (p *Prober) AWS(ctx context.Context, secrets []detect.Secret) (map[string]L
 }
 
 func (p *Prober) awsCheck(ctx context.Context, secrets []detect.Secret) (map[string]Liveness, map[string]AWSIdentity, error) {
-	var keyIDs, secretKeys []detect.Secret
+	// Group candidates by artifact first, using every artifact each
+	// credential appears in. A credential in several artifacts joins each
+	// of those groups, so pairing happens when the memberships intersect
+	// regardless of scan order; artifacts with only one half never enter a
+	// pairing loop at all.
+	type group struct {
+		keyIDs  []detect.Secret
+		secrets []detect.Secret
+	}
+	groupsByArtifact := map[string]*group{}
+	var groups []*group
+	groupFor := func(artifact string) *group {
+		g, ok := groupsByArtifact[artifact]
+		if !ok {
+			g = &group{}
+			groupsByArtifact[artifact] = g
+			groups = append(groups, g)
+		}
+		return g
+	}
 	for _, s := range secrets {
 		if s.Provider != "aws" {
 			continue
 		}
 		switch s.RuleID {
 		case detect.RuleAWSKeyID:
-			keyIDs = append(keyIDs, s)
+			// ASIA key IDs are temporary credentials: AWS requires their
+			// session token, which is neither stored nor signed here. Skip
+			// them (leaving both members Unknown) and probe only AKIA pairs.
+			if !strings.HasPrefix(s.Value, "AKIA") {
+				continue
+			}
+			for _, artifact := range secretArtifacts(s) {
+				g := groupFor(artifact)
+				g.keyIDs = append(g.keyIDs, s)
+			}
 		case detect.RuleCloudSecret:
-			secretKeys = append(secretKeys, s)
+			for _, artifact := range secretArtifacts(s) {
+				g := groupFor(artifact)
+				g.secrets = append(g.secrets, s)
+			}
 		}
 	}
 	liveness := map[string]Liveness{}
 	identities := map[string]AWSIdentity{}
-	if len(keyIDs) == 0 || len(secretKeys) == 0 {
-		return liveness, identities, nil
-	}
 	liveSecrets := map[string]bool{}
+	type pairKey struct{ idFP, idValue, secretFP, secretValue string }
+	tried := map[pairKey]bool{}
 	awsAttempts := 0
-	for _, id := range keyIDs {
-		// ASIA key IDs are temporary credentials: AWS requires their
-		// session token, which is neither stored nor signed here. Skip
-		// them (leaving both members Unknown) and probe only AKIA pairs.
-		if !strings.HasPrefix(id.Value, "AKIA") {
+	for _, g := range groups {
+		if len(g.keyIDs) == 0 || len(g.secrets) == 0 {
 			continue
 		}
-		if liveness[id.Fingerprint] == Live {
-			continue
-		}
-		for _, secret := range secretKeys {
-			if liveSecrets[secret.Fingerprint] {
+		for _, id := range g.keyIDs {
+			if liveness[id.Fingerprint] == Live {
 				continue
 			}
-			// Only pair credentials found in the same source artifact so a
-			// stray pair from bundled or mixed inputs is never sent to STS.
-			if id.Location.Artifact != secret.Location.Artifact {
-				continue
-			}
-			if p.AwsBudget > 0 && awsAttempts >= p.AwsBudget {
-				return liveness, identities, nil
-			}
-			status, identity, err := p.stsGetCallerIdentity(ctx, id.Value, secret.Value)
-			awsAttempts++
-			if errors.Is(err, errBudget) {
-				return liveness, identities, err
-			}
-			switch {
-			case err != nil:
-				// Transport failure: leave this pair Unknown.
-			case status == http.StatusOK:
-				liveness[id.Fingerprint] = Live
-				liveness[secret.Fingerprint] = Live
-				liveSecrets[secret.Fingerprint] = true
-				if identity.AccountID != "" || identity.ARNType != "" {
-					identities[id.Fingerprint] = identity
-					identities[secret.Fingerprint] = identity
+			for _, secret := range g.secrets {
+				if liveSecrets[secret.Fingerprint] {
+					continue
 				}
-			default:
-				// A 401/403 (e.g. SignatureDoesNotMatch) only condemns
+				// The same pair may share several artifacts; try it once.
+				pair := pairKey{id.Fingerprint, id.Value, secret.Fingerprint, secret.Value}
+				if tried[pair] {
+					continue
+				}
+				tried[pair] = true
+				if p.AwsBudget > 0 && awsAttempts >= p.AwsBudget {
+					return liveness, identities, nil
+				}
+				status, identity, err := p.stsGetCallerIdentity(ctx, id.Value, secret.Value)
+				awsAttempts++
+				if errors.Is(err, errBudget) {
+					return liveness, identities, err
+				}
+				if err != nil {
+					// Transport failure (STS unreachable): it says
+					// nothing about the credentials, so stop the AWS
+					// phase now instead of stalling on every remaining
+					// pair. The caller records this as a probe error;
+					// both members stay Unknown.
+					return liveness, identities, err
+				}
+				if status == http.StatusOK {
+					liveness[id.Fingerprint] = Live
+					liveness[secret.Fingerprint] = Live
+					liveSecrets[secret.Fingerprint] = true
+					if identity.AccountID != "" || identity.ARNType != "" {
+						identities[id.Fingerprint] = identity
+						identities[secret.Fingerprint] = identity
+					}
+				}
+				// A non-200 (e.g. 403 SignatureDoesNotMatch) only condemns
 				// this guessed pairing, not either member: the access
 				// key ID and the secret may each be valid but belong
 				// to different keys. Leave both Unknown so a later
 				// pairing can still prove Live, and so the CLI keeps
 				// their static severity.
-			}
-			if liveness[id.Fingerprint] == Live {
-				break // this key ID is paired; do not try it against other secrets
+				if liveness[id.Fingerprint] == Live {
+					break // this key ID is paired; do not try it against other secrets
+				}
 			}
 		}
 	}
 	return liveness, identities, nil
+}
+
+// secretArtifacts returns every artifact a secret appears in, deduplicated
+// in first-seen order. It unions Artifacts, Locations and the (first-seen)
+// Location recorded by the scanner; secrets constructed without any
+// location information fall back to the single empty artifact, preserving
+// the previous behaviour of pairing them with each other.
+func secretArtifacts(s detect.Secret) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(a string) {
+		if a != "" && !seen[a] {
+			seen[a] = true
+			out = append(out, a)
+		}
+	}
+	for _, a := range s.Artifacts {
+		add(a)
+	}
+	for _, loc := range s.Locations {
+		add(loc.Artifact)
+	}
+	add(s.Location.Artifact)
+	if len(out) == 0 {
+		return []string{""}
+	}
+	return out
 }
 
 // stsGetCallerIdentity sends one signed GET to the fixed STS host.

@@ -311,6 +311,57 @@ func TestAWSProbeOnlyWithProbeFlag(t *testing.T) {
 	}
 }
 
+// TestAWSProbeMultiArtifactPairing verifies a key ID first seen alone in
+// one file is still paired with its secret when both occur together in a
+// later file.
+func TestAWSProbeMultiArtifactPairing(t *testing.T) {
+	dir := t.TempDir()
+	accessKey := "AKIA" + "DEMO" + "1234" + "ABCD" + "5678"
+	secretKey := strings.Repeat("aB3dE5gH7jK9mN2pQ8sT", 2)
+	if err := os.WriteFile(filepath.Join(dir, "a.env"), []byte("AWS_ACCESS_KEY_ID="+accessKey+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	content := "AWS_ACCESS_KEY_ID=" + accessKey + "\nAWS_SECRET_ACCESS_KEY=" + secretKey + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "b.env"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stsHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		stsHits.Add(1)
+		if r.Host != "sts.amazonaws.com" {
+			t.Errorf("unexpected STS request host %s", r.Host)
+		}
+		_, _ = w.Write([]byte(`<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">` +
+			`<GetCallerIdentityResult><Arn>arn:aws:iam::123456789012:user/demo-user</Arn>` +
+			`<Account>123456789012</Account></GetCallerIdentityResult></GetCallerIdentityResponse>`))
+	}))
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	env := Env{ProbeClient: &http.Client{Transport: rewrite{u}}}
+	r := run(t, env, "scan", dir, "--probe", "--i-own-this", "--format", "json")
+	if r.code != ExitPolicy {
+		t.Fatalf("exit %d: %s %s", r.code, r.out, r.err)
+	}
+	rep := parse(t, r.out)
+	for _, rule := range []string{"AW008", "AW004"} {
+		found := false
+		for _, f := range rep.Findings {
+			if f.RuleID == rule {
+				found = true
+				if !f.Probed || !strings.Contains(f.Detail, "account 123456789012 (user)") {
+					t.Errorf("%s not verified via shared artifact: %+v", rule, f)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("probe scan missing %s: %s", rule, r.out)
+		}
+	}
+	if got := stsHits.Load(); got != 1 {
+		t.Errorf("STS hits = %d, want 1", got)
+	}
+}
+
 func TestAWSProbeDoesNotStarveTokenChecks(t *testing.T) {
 	// With a budget of 1, the existing bare-token check (OpenAI) must
 	// run before AWS pairing, and the unprobed AWS findings must keep

@@ -216,10 +216,10 @@ func cmdScan(args []string, env Env) error {
 		// Bare-token checks run before AWS pairing: AWS search can try
 		// many combinations, and must not consume the budget that token
 		// checks would have had. AWS pairs are then checked separately
-		// so the report can name the account and ARN type; Secrets is
-		// given only the bare tokens so no pair is probed twice. This
+		// via AWS (the only AWS code path; Secrets handles bare tokens
+		// only) so the report can name the account and ARN type. This
 		// whole block runs only with --probe.
-		live, err := p.Secrets(ctx, withoutAWS(inv.Secrets))
+		live, err := p.Secrets(ctx, inv.Secrets)
 		if err != nil {
 			rep.ProbeErrors = append(rep.ProbeErrors, err.Error())
 		}
@@ -250,11 +250,6 @@ func cmdScan(args []string, env Env) error {
 				all[i].Probed = true
 				all[i].Detail = joinDetail(all[i].Detail, "verified live: the provider accepted this key")
 			case probe.Rejected:
-				if all[i].Provider == "aws" {
-					// A failed guessed AWS pair does not prove either
-					// member invalid; keep the static severity.
-					continue
-				}
 				all[i].Probed = true
 				all[i].SetSeverity(finding.Low)
 				all[i].Detail = joinDetail(all[i].Detail, "rejected by the provider (revoked or invalid); remove it from the build")
@@ -308,18 +303,6 @@ func cmdScan(args []string, env Env) error {
 		return policyError{fmt.Errorf("findings at or above %q", *failOn)}
 	}
 	return nil
-}
-
-// withoutAWS returns only the secrets checked as bare bearer tokens; AWS
-// credentials are checked as pairs by probe.Prober.AWS.
-func withoutAWS(in []detect.Secret) []detect.Secret {
-	out := make([]detect.Secret, 0, len(in))
-	for _, s := range in {
-		if s.Provider != "aws" {
-			out = append(out, s)
-		}
-	}
-	return out
 }
 
 func joinDetail(a, b string) string {
