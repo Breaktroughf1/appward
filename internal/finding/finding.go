@@ -57,9 +57,15 @@ const (
 
 // Location is where something was found.
 type Location struct {
-	Artifact string `json:"artifact"`         // e.g. app.apk!classes.dex or dist/main.js
-	Line     int    `json:"line,omitempty"`   // 1-based, text files only
-	Offset   int64  `json:"offset,omitempty"` // byte offset, binary files
+	Artifact string `json:"artifact"` // e.g. app.apk!classes.dex or dist/main.js
+	// ArtifactID uniquely identifies the scanned artifact instance. Display
+	// names can repeat (e.g. duplicate archive entry names), so pairing
+	// decisions use this ID, never Artifact alone. Empty for locations
+	// constructed without source-walker identity; callers fall back to
+	// Artifact. Not reported: it is scan-internal bookkeeping.
+	ArtifactID string `json:"-"`
+	Line       int    `json:"line,omitempty"`   // 1-based, text files only
+	Offset     int64  `json:"offset,omitempty"` // byte offset, binary files
 }
 
 func (l Location) String() string {

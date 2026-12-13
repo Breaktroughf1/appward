@@ -16,7 +16,9 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"unicode/utf8"
 )
 
@@ -38,9 +40,26 @@ var DefaultLimits = Limits{
 
 // Artifact is one file's content.
 type Artifact struct {
+	// ID uniquely identifies this artifact instance within the process.
+	// It is assigned by Walker (and Fetcher) on emission when empty.
+	// Display names are not unique: an archive can contain two entries
+	// with the same name, so downstream pairing must use ID, while Name
+	// remains the human-readable label for reports. Manually constructed
+	// artifacts may leave ID empty, in which case callers fall back to
+	// Name.
+	ID     string
 	Name   string // display path, archive members as outer.apk!inner/path
 	Data   []byte
 	Binary bool
+}
+
+// artifactSeq hands out process-unique artifact IDs. A single global
+// counter (rather than a per-Walker one) keeps IDs distinct even when
+// several walkers feed one scanner.
+var artifactSeq atomic.Uint64
+
+func nextArtifactID() string {
+	return strconv.FormatUint(artifactSeq.Add(1), 10)
 }
 
 // Visitor receives artifacts; returning an error stops the walk.
@@ -208,6 +227,9 @@ func readEntry(zf *zip.File, limit int64) ([]byte, error) {
 }
 
 func (w *Walker) emit(a Artifact, visit Visitor) error {
+	if a.ID == "" {
+		a.ID = nextArtifactID()
+	}
 	w.total += int64(len(a.Data))
 	if w.total > w.Limits.MaxTotalBytes {
 		return errTotal

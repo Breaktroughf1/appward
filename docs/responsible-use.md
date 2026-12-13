@@ -31,6 +31,7 @@ If you study apps you don't own, for example a "state of AI-built apps" report:
 | Firebase Storage | `GET …/v0/b/<bucket>/o?maxResults=1` | whether objects exist |
 | Google API keys | `GET generativelanguage.googleapis.com/v1beta/models?pageSize=1` | accepted or not |
 | OpenAI, Anthropic, Groq, OpenRouter, Hugging Face, GitHub | model list, key info or rate-limit endpoints | accepted or not |
+| AWS key pair | `GET sts.amazonaws.com/?Action=GetCallerIdentity&Version=2011-06-15`, SigV4-signed with the found pair | account ID and ARN type only (never the key or the full ARN) |
 
 How probes behave:
 

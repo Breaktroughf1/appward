@@ -1,8 +1,10 @@
 package cli
 
 import (
+	"archive/zip"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -10,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/Breaktroughf1/appward/internal/fixture"
@@ -57,6 +60,7 @@ type jsonReport struct {
 		ID     string `json:"id"`
 		Status string `json:"status"`
 	} `json:"blastRadius"`
+	ProbeErrors []string `json:"probeErrors,omitempty"`
 }
 
 func parse(t *testing.T, s string) jsonReport {
@@ -224,6 +228,294 @@ func TestProbe(t *testing.T) {
 	md := run(t, env, "scan", dir, "--probe", "--i-own-this", "--format", "markdown").out
 	if !strings.Contains(md, "```mermaid") || !strings.Contains(md, "Exposed: verified") {
 		t.Errorf("markdown report missing blast radius:\n%s", md)
+	}
+}
+
+func TestAWSProbeOnlyWithProbeFlag(t *testing.T) {
+	dir := t.TempDir()
+	accessKey := "AKIA" + "DEMO" + "1234" + "ABCD" + "5678"
+	secretKey := strings.Repeat("aB3dE5gH7jK9mN2pQ8sT", 2) // 40 chars, high entropy
+	content := "AWS_ACCESS_KEY_ID=" + accessKey + "\nAWS_SECRET_ACCESS_KEY=" + secretKey + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "aws.env"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Without --probe there is no STS call and no account is reported.
+	static := run(t, Env{}, "scan", dir, "--format", "json", "--fail-on", "none")
+	if strings.Contains(static.out, "123456789012") {
+		t.Errorf("static scan reported an AWS account:\n%s", static.out)
+	}
+	staticRep := parse(t, static.out)
+	for _, rule := range []string{"AW008", "AW004"} {
+		found := false
+		for _, f := range staticRep.Findings {
+			if f.RuleID == rule {
+				found = true
+				if f.Probed {
+					t.Errorf("static %s marked probed", rule)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("static scan missing %s: %s", rule, static.out)
+		}
+	}
+
+	var stsHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		stsHits.Add(1)
+		if r.Method != http.MethodGet || r.Host != "sts.amazonaws.com" {
+			t.Errorf("unexpected STS request %s %s", r.Method, r.Host)
+		}
+		if r.URL.Query().Get("Action") != "GetCallerIdentity" {
+			t.Errorf("STS query = %q", r.URL.RawQuery)
+		}
+		if authz := r.Header.Get("Authorization"); !strings.Contains(authz, accessKey+"/") ||
+			!strings.Contains(authz, "/sts/aws4_request") {
+			t.Errorf("STS Authorization = %q", authz)
+		}
+		_, _ = w.Write([]byte(`<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">` +
+			`<GetCallerIdentityResult><Arn>arn:aws:iam::123456789012:user/demo-user</Arn>` +
+			`<Account>123456789012</Account></GetCallerIdentityResult></GetCallerIdentityResponse>`))
+	}))
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	env := Env{ProbeClient: &http.Client{Transport: rewrite{u}}}
+	r := run(t, env, "scan", dir, "--probe", "--i-own-this", "--format", "json")
+	if r.code != ExitPolicy {
+		t.Fatalf("exit %d: %s %s", r.code, r.out, r.err)
+	}
+	rep := parse(t, r.out)
+	seen := map[string]bool{}
+	for _, f := range rep.Findings {
+		if f.RuleID == "AW008" || f.RuleID == "AW004" {
+			seen[f.RuleID] = true
+			if !f.Probed {
+				t.Errorf("%s not marked probed: %+v", f.RuleID, f)
+			}
+			if !strings.Contains(f.Detail, "account 123456789012 (user)") {
+				t.Errorf("%s detail = %q, want account + ARN type only", f.RuleID, f.Detail)
+			}
+		}
+	}
+	for _, rule := range []string{"AW008", "AW004"} {
+		if !seen[rule] {
+			t.Errorf("probe scan missing %s: %s", rule, r.out)
+		}
+	}
+	if strings.Contains(r.out, secretKey) || strings.Contains(r.out, accessKey) {
+		t.Errorf("probe output leaks a full AWS key:\n%s", r.out)
+	}
+	if strings.Contains(r.out, "demo-user") {
+		t.Errorf("probe output leaks the full ARN principal:\n%s", r.out)
+	}
+	if got := stsHits.Load(); got != 1 {
+		t.Errorf("STS hits = %d, want 1 (no double probe)", got)
+	}
+}
+
+// TestAWSProbeMultiArtifactPairing verifies a key ID first seen alone in
+// one file is still paired with its secret when both occur together in a
+// later file.
+func TestAWSProbeMultiArtifactPairing(t *testing.T) {
+	dir := t.TempDir()
+	accessKey := "AKIA" + "DEMO" + "1234" + "ABCD" + "5678"
+	secretKey := strings.Repeat("aB3dE5gH7jK9mN2pQ8sT", 2)
+	if err := os.WriteFile(filepath.Join(dir, "a.env"), []byte("AWS_ACCESS_KEY_ID="+accessKey+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	content := "AWS_ACCESS_KEY_ID=" + accessKey + "\nAWS_SECRET_ACCESS_KEY=" + secretKey + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "b.env"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stsHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		stsHits.Add(1)
+		if r.Host != "sts.amazonaws.com" {
+			t.Errorf("unexpected STS request host %s", r.Host)
+		}
+		_, _ = w.Write([]byte(`<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">` +
+			`<GetCallerIdentityResult><Arn>arn:aws:iam::123456789012:user/demo-user</Arn>` +
+			`<Account>123456789012</Account></GetCallerIdentityResult></GetCallerIdentityResponse>`))
+	}))
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	env := Env{ProbeClient: &http.Client{Transport: rewrite{u}}}
+	r := run(t, env, "scan", dir, "--probe", "--i-own-this", "--format", "json")
+	if r.code != ExitPolicy {
+		t.Fatalf("exit %d: %s %s", r.code, r.out, r.err)
+	}
+	rep := parse(t, r.out)
+	for _, rule := range []string{"AW008", "AW004"} {
+		found := false
+		for _, f := range rep.Findings {
+			if f.RuleID == rule {
+				found = true
+				if !f.Probed || !strings.Contains(f.Detail, "account 123456789012 (user)") {
+					t.Errorf("%s not verified via shared artifact: %+v", rule, f)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("probe scan missing %s: %s", rule, r.out)
+		}
+	}
+	if got := stsHits.Load(); got != 1 {
+		t.Errorf("STS hits = %d, want 1", got)
+	}
+}
+
+func TestAWSProbeDoesNotStarveTokenChecks(t *testing.T) {
+	// With a budget of 1, the existing bare-token check (OpenAI) must
+	// run before AWS pairing, and the unprobed AWS findings must keep
+	// their static severity.
+	dir := t.TempDir()
+	accessKey := "AKIA" + "DEMO" + "1234" + "ABCD" + "5678"
+	secretKey := strings.Repeat("aB3dE5gH7jK9mN2pQ8sT", 2)
+	openAI := "sk-proj-" + strings.Repeat("aB3dE5gH7jK9mN2pQ8sT", 3)
+	content := "AWS_ACCESS_KEY_ID=" + accessKey + "\nAWS_SECRET_ACCESS_KEY=" + secretKey +
+		"\nOPENAI_API_KEY=" + openAI + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "mixed.env"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stsHits, openAIHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Host {
+		case "sts.amazonaws.com":
+			stsHits.Add(1)
+			_, _ = w.Write([]byte(`<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">` +
+				`<GetCallerIdentityResult><Arn>arn:aws:iam::123456789012:user/demo-user</Arn>` +
+				`<Account>123456789012</Account></GetCallerIdentityResult></GetCallerIdentityResponse>`))
+		case "api.openai.com":
+			openAIHits.Add(1)
+			w.WriteHeader(401)
+		default:
+			t.Errorf("unexpected probe host %s", r.Host)
+			w.WriteHeader(404)
+		}
+	}))
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	env := Env{ProbeClient: &http.Client{Transport: rewrite{u}}}
+	r := run(t, env, "scan", dir, "--probe", "--i-own-this", "--probe-budget", "1", "--format", "json")
+	if r.code != ExitPolicy {
+		t.Fatalf("exit %d: %s %s", r.code, r.out, r.err)
+	}
+	rep := parse(t, r.out)
+	if !rep.has("AW005", "low") {
+		t.Errorf("OpenAI token not checked/rejected first: %s", r.out)
+	}
+	if !rep.has("AW008", "high") || !rep.has("AW004", "critical") {
+		t.Errorf("unresolved AWS findings lost static severity: %s", r.out)
+	}
+	if openAIHits.Load() != 1 {
+		t.Errorf("OpenAI hits = %d, want 1", openAIHits.Load())
+	}
+	if stsHits.Load() != 0 {
+		t.Errorf("STS hits = %d, want 0 (budget spent on token check first)", stsHits.Load())
+	}
+}
+
+// TestAWSProbeDuplicateArchiveEntryNamesNotPaired verifies two archive
+// entries with the same display name but different content (one half of
+// the pair in each) never trigger an STS request: pairing follows the
+// unique artifact identity assigned by the walker, not the name.
+func TestAWSProbeDuplicateArchiveEntryNamesNotPaired(t *testing.T) {
+	dir := t.TempDir()
+	accessKey := "AKIA" + "DEMO" + "1234" + "ABCD" + "5678"
+	secretKey := strings.Repeat("aB3dE5gH7jK9mN2pQ8sT", 2)
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for _, content := range []string{
+		"AWS_ACCESS_KEY_ID=" + accessKey + "\n",
+		"AWS_SECRET_ACCESS_KEY=" + secretKey + "\n",
+	} {
+		w, err := zw.Create("dup.env")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(content)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "app.zip"), buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stsHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		stsHits.Add(1)
+		_, _ = w.Write([]byte(callerIdentity))
+	}))
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	env := Env{ProbeClient: &http.Client{Transport: rewrite{u}}}
+	r := run(t, env, "scan", dir, "--probe", "--i-own-this", "--format", "json")
+	if r.code != ExitPolicy {
+		t.Fatalf("exit %d: %s %s", r.code, r.out, r.err)
+	}
+	if got := stsHits.Load(); got != 0 {
+		t.Errorf("STS hits = %d, want 0 (halves in distinct same-name entries)", got)
+	}
+	rep := parse(t, r.out)
+	if !rep.has("AW008", "high") || !rep.has("AW004", "critical") {
+		t.Errorf("duplicate-name entries lost static AWS findings: %s", r.out)
+	}
+	for _, f := range rep.Findings {
+		if f.Probed {
+			t.Errorf("finding from distinct same-name entry marked probed: %+v", f)
+		}
+	}
+	if strings.Contains(r.out, "123456789012") {
+		t.Errorf("report includes STS account for unpaired halves:\n%s", r.out)
+	}
+}
+
+const callerIdentity = `<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">` +
+	`<GetCallerIdentityResult><Arn>arn:aws:iam::123456789012:user/demo-user</Arn>` +
+	`<Account>123456789012</Account></GetCallerIdentityResult></GetCallerIdentityResponse>`
+
+type failingRoundTripper struct{ calls *atomic.Int32 }
+
+func (f failingRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	f.calls.Add(1)
+	return nil, errors.New("dial boom")
+}
+
+// TestAWSProbeStopsAfterTransportError verifies a transport failure from
+// STS stops the AWS phase after the first attempt, is recorded as a probe
+// error in the report, and leaves the AWS findings at static severity.
+func TestAWSProbeStopsAfterTransportError(t *testing.T) {
+	dir := t.TempDir()
+	content := "AWS_ACCESS_KEY_ID=" + "AKIA" + "DEMO" + "1234" + "ABCD" + "5678" + "\n" +
+		"AWS_SECRET_ACCESS_KEY=" + strings.Repeat("aB3dE5gH7jK9mN2pQ8sT", 2) + "\n" +
+		"AWS_ACCESS_KEY_ID=" + "AKIA" + "WXYZ" + "9876" + "DCBA" + "4321" + "\n" +
+		"AWS_SECRET_ACCESS_KEY=" + strings.Repeat("zY9xW7vU5tS3rQ1pO8nM", 2) + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "a.env"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	env := Env{ProbeClient: &http.Client{Transport: failingRoundTripper{&calls}}}
+	r := run(t, env, "scan", dir, "--probe", "--i-own-this", "--format", "json")
+	if r.code != ExitPolicy {
+		t.Fatalf("exit %d: %s %s", r.code, r.out, r.err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Errorf("STS attempts = %d, want 1 (stop after transport error)", got)
+	}
+	rep := parse(t, r.out)
+	if joined := strings.Join(rep.ProbeErrors, "; "); !strings.Contains(joined, "dial boom") {
+		t.Errorf("probeErrors = %q, want dial boom: %s", rep.ProbeErrors, r.out)
+	}
+	if !rep.has("AW008", "high") || !rep.has("AW004", "critical") {
+		t.Errorf("transport error changed AWS static severity: %s", r.out)
+	}
+	for _, f := range rep.Findings {
+		if f.Probed {
+			t.Errorf("unresolved AWS finding marked probed after transport error: %+v", f)
+		}
 	}
 }
 

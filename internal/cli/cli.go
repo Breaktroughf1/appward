@@ -213,11 +213,38 @@ func cmdScan(args []string, env Env) error {
 		if err != nil {
 			rep.ProbeErrors = append(rep.ProbeErrors, err.Error())
 		}
+		// Bare-token checks run before AWS pairing: AWS search can try
+		// many combinations, and must not consume the budget that token
+		// checks would have had. AWS pairs are then checked separately
+		// via AWS (the only AWS code path; Secrets handles bare tokens
+		// only) so the report can name the account and ARN type. This
+		// whole block runs only with --probe.
 		live, err := p.Secrets(ctx, inv.Secrets)
 		if err != nil {
 			rep.ProbeErrors = append(rep.ProbeErrors, err.Error())
 		}
+		awsLive, awsIdent, err := p.AWS(ctx, inv.Secrets)
+		if err != nil {
+			rep.ProbeErrors = append(rep.ProbeErrors, err.Error())
+		}
+		for fp, lv := range awsLive {
+			live[fp] = lv
+		}
 		for i := range all {
+			if id, ok := awsIdent[all[i].Fingerprint]; ok {
+				detail := "verified live: AWS STS accepted this key pair"
+				switch {
+				case id.AccountID != "" && id.ARNType != "":
+					detail += fmt.Sprintf(" for account %s (%s)", id.AccountID, id.ARNType)
+				case id.AccountID != "":
+					detail += " for account " + id.AccountID
+				case id.ARNType != "":
+					detail += " (" + id.ARNType + ")"
+				}
+				all[i].Probed = true
+				all[i].Detail = joinDetail(all[i].Detail, detail)
+				continue
+			}
 			switch live[all[i].Fingerprint] {
 			case probe.Live:
 				all[i].Probed = true

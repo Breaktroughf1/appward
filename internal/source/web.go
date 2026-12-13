@@ -58,7 +58,7 @@ func (f *Fetcher) Walk(ctx context.Context, target string, visit Visitor) error 
 	if err != nil {
 		return err
 	}
-	if err := visit(Artifact{Name: final.String(), Data: page}); err != nil {
+	if err := visit(Artifact{ID: nextArtifactID(), Name: final.String(), Data: page}); err != nil {
 		return err
 	}
 	queue := []string{}
@@ -89,7 +89,7 @@ func (f *Fetcher) Walk(ctx context.Context, target string, visit Visitor) error 
 		if err != nil {
 			continue
 		}
-		if err := visit(Artifact{Name: next, Data: data}); err != nil {
+		if err := visit(Artifact{ID: nextArtifactID(), Name: next, Data: data}); err != nil {
 			return err
 		}
 		for _, m := range chunkRef.FindAllSubmatch(data, -1) {

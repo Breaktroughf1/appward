@@ -9,6 +9,8 @@
 //   - Firebase Storage: list with maxResults=1, reporting only whether objects exist
 //   - Google API keys: list Gemini models (free, returns no user data)
 //   - LLM and source-control tokens: list models / rate limit (free)
+//   - AWS key pairs: a SigV4-signed GET to STS GetCallerIdentity on the fixed
+//     sts.amazonaws.com host, reporting only the account ID and ARN type
 //
 // Response bodies are discarded after counting. Nothing is ever written.
 // Probes only go to hosts matching strict provider patterns.
@@ -54,19 +56,40 @@ type Prober struct {
 	Delay  time.Duration
 	UA     string
 	Log    func(string)
-	used   int
+	// AwsBudget caps the number of STS GetCallerIdentity attempts AWS may
+	// make, independently of the general probe budget, so a slow or
+	// unreachable STS endpoint cannot consume the entire budget and
+	// withhold the report and exit result. Zero means uncapped (bounded
+	// only by the general budget).
+	AwsBudget int
+	used      int
 }
 
 // New returns a Prober with conservative defaults.
 func New() *Prober {
 	return &Prober{Client: &http.Client{Timeout: 15 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
-		Budget: 400, Delay: 150 * time.Millisecond, UA: "appward-probe (owner-attested; read-only)"}
+		Budget: 400, Delay: 150 * time.Millisecond, UA: "appward-probe (owner-attested; read-only)",
+		AwsBudget: 40}
 }
 
 var errBudget = errors.New("probe request budget exhausted")
 
 func (p *Prober) do(ctx context.Context, method, rawURL string, hdr map[string]string) (int, http.Header, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, nil)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	req.Header.Set("User-Agent", p.UA)
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
+	return p.send(ctx, req)
+}
+
+// send runs one budgeted probe request. The caller sets the User-Agent and
+// any other headers (for AWS, the SigV4 Authorization header) on req first.
+func (p *Prober) send(ctx context.Context, req *http.Request) (int, http.Header, []byte, error) {
 	if p.used >= p.Budget {
 		return 0, nil, nil, errBudget
 	}
@@ -78,20 +101,22 @@ func (p *Prober) do(ctx context.Context, method, rawURL string, hdr map[string]s
 		}
 	}
 	p.used++
-	req, err := http.NewRequestWithContext(ctx, method, rawURL, nil)
-	if err != nil {
-		return 0, nil, nil, err
-	}
-	req.Header.Set("User-Agent", p.UA)
-	for k, v := range hdr {
-		req.Header.Set(k, v)
-	}
 	resp, err := p.Client.Do(req)
 	if err != nil {
 		return 0, nil, nil, err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	// A body truncated before its declared Content-Length
+	// (io.ErrUnexpectedEOF) must not be treated as a complete body, but the
+	// status line is already decisive for callers that only read it: a 200
+	// from the Gemini or Realtime Database checks proves readability even if
+	// the count is unavailable. So the status is returned with the partial
+	// body and the error, and only the STS caller, which must parse the
+	// identity from the body, treats it as a failure (Unknown, stop AWS).
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	if err != nil {
+		return resp.StatusCode, resp.Header, body, err
+	}
 	return resp.StatusCode, resp.Header, body, nil
 }
 
@@ -228,8 +253,14 @@ func (p *Prober) Firebase(ctx context.Context, fb detect.FirebaseApp) ([]finding
 		if errors.Is(err, errBudget) {
 			return out, err
 		}
-		if err != nil || status != http.StatusOK {
+		// A 200 proves the database is readable even if the body was cut
+		// short, so keep that result, record the read error, and fall back
+		// to the uncounted detail below.
+		if status != http.StatusOK {
 			continue
+		}
+		if err != nil {
+			p.logf("firebase rtdb %s: %v", db, err)
 		}
 		f := finding.New(RuleRTDB, "firebase", "Realtime Database readable: "+strings.TrimPrefix(db, "https://"), "")
 		trimmed := strings.TrimSpace(string(body))
@@ -256,8 +287,11 @@ func (p *Prober) Firebase(ctx context.Context, fb detect.FirebaseApp) ([]finding
 		if errors.Is(err, errBudget) {
 			return out, err
 		}
-		if err != nil || status != http.StatusOK {
+		if status != http.StatusOK {
 			continue
+		}
+		if err != nil {
+			p.logf("firebase storage %s: %v", b, err)
 		}
 		var list struct {
 			Items    []any `json:"items"`
@@ -279,8 +313,13 @@ func (p *Prober) Firebase(ctx context.Context, fb detect.FirebaseApp) ([]finding
 		if errors.Is(err, errBudget) {
 			return out, err
 		}
-		if err != nil || status != http.StatusOK {
+		// The Gemini check ignores the body: a 200 means the key was
+		// accepted, so a body-read error must not discard that result.
+		if status != http.StatusOK {
 			continue
+		}
+		if err != nil {
+			p.logf("gemini key %s: %v", finding.Redact(k), err)
 		}
 		f := finding.New(RuleGemini, "google", "API key can call Gemini: "+finding.Redact(k), "the Generative Language API accepts this key")
 		f.Redacted, f.Asset, f.Probed = finding.Redact(k), "firebase", true
@@ -320,8 +359,12 @@ var liveChecks = map[string]liveCheck{
 
 func bearer(v string) map[string]string { return map[string]string{"Authorization": "Bearer " + v} }
 
-// Secrets checks whether tokens are accepted by their provider using
-// free metadata endpoints. Results are keyed by fingerprint.
+// Secrets checks whether bare tokens are accepted by their provider using
+// free metadata endpoints. Results are keyed by fingerprint. AWS key pairs
+// are not bare tokens: they are checked only via AWS (a signed STS
+// GetCallerIdentity request), so there is exactly one code path for them
+// and no pair is probed twice. AWS secrets simply have no entry in
+// liveChecks and are ignored here.
 func (p *Prober) Secrets(ctx context.Context, secrets []detect.Secret) (map[string]Liveness, error) {
 	out := map[string]Liveness{}
 	for _, s := range secrets {

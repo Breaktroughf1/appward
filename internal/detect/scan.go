@@ -17,6 +17,25 @@ type Secret struct {
 	Provider    string
 	Value       string
 	Fingerprint string
+	// Location is where the secret was first detected.
+	Location finding.Location
+	// Locations records where the secret was detected (capped like finding
+	// locations). AWS pairing uses every artifact in Artifacts, so a pair
+	// that only co-occurs in a later artifact is still eligible.
+	Locations []finding.Location
+	// Artifacts is the deduplicated set of artifact display names the
+	// secret appears in, in first-seen order. Unlike Locations it is not
+	// capped, so pairing does not depend on scan order or on how often a
+	// value repeats. Names are for display only: they can repeat for
+	// distinct archive entries.
+	Artifacts []string
+	// ArtifactIDs is the deduplicated set of unique artifact identities
+	// (source.Artifact.ID) the secret appears in, in first-seen order,
+	// uncapped like Artifacts. AWS pairing groups by these IDs so two
+	// distinct entries sharing a display name never pair. When a secret
+	// was built from artifacts without IDs, the display name stands in
+	// as the identity.
+	ArtifactIDs []string
 }
 
 // SupabaseProject is a Supabase backend referenced by the app.
@@ -56,13 +75,27 @@ type Scanner struct {
 	tables    map[string]bool
 	fb        map[string]map[string]bool
 	artifacts int
+	// Membership sets backing the ordered Artifacts/ArtifactIDs slices
+	// (and the anon-key lists). They make each append decision O(1)
+	// instead of scanning every prior entry, so one key repeated across
+	// tens of thousands of files stays linear. Keyed by secret key
+	// (rule + value) for the artifact sets.
+	artifactIDSeen   map[string]map[string]bool // secret key -> artifact identity seen
+	artifactNameSeen map[string]map[string]bool // secret key -> display name seen
+	anonSeen         map[string]bool            // anonNoRef values seen
+	projectAnonSeen  map[string]map[string]bool // supabase ref -> anon keys seen
 }
 
 // NewScanner returns an empty scanner.
 func NewScanner() *Scanner {
 	return &Scanner{hits: map[string]*finding.Finding{}, secrets: map[string]Secret{},
 		supa: map[string]*SupabaseProject{}, tables: map[string]bool{},
-		fb: map[string]map[string]bool{"key": {}, "project": {}, "rtdb": {}, "bucket": {}}}
+		fb:               map[string]map[string]bool{"key": {}, "project": {}, "rtdb": {}, "bucket": {}},
+		artifactIDSeen:   map[string]map[string]bool{},
+		artifactNameSeen: map[string]map[string]bool{},
+		anonSeen:         map[string]bool{},
+		projectAnonSeen:  map[string]map[string]bool{},
+	}
 }
 
 var (
@@ -170,11 +203,61 @@ func (s *Scanner) record(id, provider, title, v string, sev finding.Severity, lo
 		nf.Fingerprint = finding.Fingerprint(id, v)
 		s.hits[key] = &nf
 		s.order = append(s.order, key)
-		s.secrets[key] = Secret{RuleID: id, Provider: provider, Value: v, Fingerprint: nf.Fingerprint}
+		sec := Secret{RuleID: id, Provider: provider, Value: v, Fingerprint: nf.Fingerprint,
+			Location: loc, Locations: []finding.Location{loc}}
+		s.recordArtifact(key, &sec, loc)
+		s.secrets[key] = sec
 		f = &nf
+	} else {
+		sec := s.secrets[key]
+		if len(sec.Locations) < MaxLocations {
+			sec.Locations = append(sec.Locations, loc)
+		}
+		s.recordArtifact(key, &sec, loc)
+		s.secrets[key] = sec
 	}
 	if len(f.Locations) < MaxLocations {
 		f.Locations = append(f.Locations, loc)
+	}
+}
+
+// recordArtifact adds loc's artifact to sec's ordered Artifacts (display
+// names) and ArtifactIDs (unique identities), each in O(1) via the
+// scanner-owned membership sets. First-seen order is preserved in the
+// slices; the sets only answer "already recorded?". An artifact without
+// a unique ID falls back to its display name as identity.
+func (s *Scanner) recordArtifact(key string, sec *Secret, loc finding.Location) {
+	if s.artifactNameSeen == nil {
+		s.artifactNameSeen = map[string]map[string]bool{}
+	}
+	if s.artifactIDSeen == nil {
+		s.artifactIDSeen = map[string]map[string]bool{}
+	}
+	if loc.Artifact != "" {
+		seen := s.artifactNameSeen[key]
+		if seen == nil {
+			seen = map[string]bool{}
+			s.artifactNameSeen[key] = seen
+		}
+		if !seen[loc.Artifact] {
+			seen[loc.Artifact] = true
+			sec.Artifacts = append(sec.Artifacts, loc.Artifact)
+		}
+	}
+	artID := loc.ArtifactID
+	if artID == "" {
+		artID = loc.Artifact
+	}
+	if artID != "" {
+		seen := s.artifactIDSeen[key]
+		if seen == nil {
+			seen = map[string]bool{}
+			s.artifactIDSeen[key] = seen
+		}
+		if !seen[artID] {
+			seen[artID] = true
+			sec.ArtifactIDs = append(sec.ArtifactIDs, artID)
+		}
 	}
 }
 
@@ -190,7 +273,7 @@ func (s *Scanner) project(ref string) *SupabaseProject {
 func (s *Scanner) supabaseKey(v, id string, loc finding.Location) {
 	if strings.HasPrefix(v, "sb_") {
 		if id == RuleSupabaseAnon {
-			s.anonNoRef = appendUnique(s.anonNoRef, v)
+			s.addAnonNoRef(v)
 		}
 		return
 	}
@@ -198,7 +281,7 @@ func (s *Scanner) supabaseKey(v, id string, loc finding.Location) {
 	ref, _ := c["ref"].(string)
 	if ref == "" {
 		if id == RuleSupabaseAnon {
-			s.anonNoRef = appendUnique(s.anonNoRef, v)
+			s.addAnonNoRef(v)
 		}
 		return
 	}
@@ -206,10 +289,37 @@ func (s *Scanner) supabaseKey(v, id string, loc finding.Location) {
 	if id == RuleSupabaseServiceRole {
 		p.ServiceKey = true
 	} else {
-		p.AnonKeys = appendUnique(p.AnonKeys, v)
+		s.addProjectAnonKey(p, v)
 	}
 	if len(p.Locations) < MaxLocations {
 		p.Locations = append(p.Locations, loc)
+	}
+}
+
+// addAnonNoRef appends v to anonNoRef once, in first-seen order, in O(1).
+func (s *Scanner) addAnonNoRef(v string) {
+	if s.anonSeen == nil {
+		s.anonSeen = map[string]bool{}
+	}
+	if !s.anonSeen[v] {
+		s.anonSeen[v] = true
+		s.anonNoRef = append(s.anonNoRef, v)
+	}
+}
+
+// addProjectAnonKey appends v to p.AnonKeys once, in first-seen order, in O(1).
+func (s *Scanner) addProjectAnonKey(p *SupabaseProject, v string) {
+	if s.projectAnonSeen == nil {
+		s.projectAnonSeen = map[string]map[string]bool{}
+	}
+	seen := s.projectAnonSeen[p.Ref]
+	if seen == nil {
+		seen = map[string]bool{}
+		s.projectAnonSeen[p.Ref] = seen
+	}
+	if !seen[v] {
+		seen[v] = true
+		p.AnonKeys = append(p.AnonKeys, v)
 	}
 }
 
@@ -243,7 +353,7 @@ func (s *Scanner) Finish() *Inventory {
 		p := s.supa[r]
 		if len(refs) == 1 {
 			for _, k := range s.anonNoRef {
-				p.AnonKeys = appendUnique(p.AnonKeys, k)
+				s.addProjectAnonKey(p, k)
 			}
 		}
 		p.Tables = tables
@@ -261,13 +371,4 @@ func sortedKeys(m map[string]bool) []string {
 	}
 	sort.Strings(out)
 	return out
-}
-
-func appendUnique(xs []string, v string) []string {
-	for _, x := range xs {
-		if x == v {
-			return xs
-		}
-	}
-	return append(xs, v)
 }
