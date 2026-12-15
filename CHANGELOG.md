@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.2.0 — 2026-12-15
 
 ### Added
 - AWS access key pairs are verified with a SigV4-signed STS `GetCallerIdentity` probe (only under `--probe --i-own-this`); the report records only the account ID and ARN type, never the key.
